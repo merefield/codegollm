@@ -153,6 +153,18 @@ Each workspace gets a resumable session file at `.codegollm/session.json`. On st
 
 When launched from another directory, `codegollm` uses that directory as the workspace root. It loads `config.yaml` from the current directory if present, otherwise from the directory containing the `codegollm` binary.
 
+## Disclaimer
+
+Whilst using ChatGPT/Codex auth to consume your Codex quota is technically supported, use at your own risk.
+
+The closest explicit policy language is in OpenAI's terms: users must not bypass rate limits/restrictions or protective measures, and business terms separately prohibit extracting data from services except as permitted and circumventing usage limits. See [OpenAI Terms lines 51-58](https://openai.com/policies/terms-of-use/) and [Business Terms section 3.3](https://openai.com/policies/may-2025-business-terms/).
+
+OpenAI's ChatGPT agent policy also says users [may not bypass rate limits, restrictions, or safety measures.](https://openai.com/policies/using-chatgpt-agent-in-line-with-our-policies/)
+
+Using ChatGPT/Codex auth to utilise the Codex backend with CodeGoLLM is in a gray area. Treat `openai-codex` auth as "best-effort compatibility with the Codex backend."
+
+The safer supported route is `provider: openai` with a Platform API key, or `provider: ollama` for local models.
+
 ## License
 
 CodeGollm is licensed under the GNU General Public License, version 2. See `LICENSE.txt` and `COPYRIGHT.txt`.
