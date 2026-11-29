@@ -69,6 +69,9 @@ func (m model) contextMessages() []ChatMessage {
 			Role: "system", Content: "Conversation and workspace history summary:\n" + m.summary,
 		})
 	}
+	if m.goalActive() {
+		messages = append(messages, m.goalInstructions())
+	}
 	start := toolSafeHistoryStart(m.messages, m.historyStart())
 	firstUser, lastUser := userObjectives(m.messages)
 	if firstUser >= 0 && firstUser < start {
@@ -211,6 +214,9 @@ func (m model) failConversation(err error) model {
 	m.busy = false
 	m.err = err
 	m.logs = append(m.logs, logLine{Kind: "error", Text: err.Error()})
+	if m.goalActive() {
+		return m.finishGoal(goalBlocked, err.Error())
+	}
 	return m
 }
 

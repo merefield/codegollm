@@ -18,7 +18,7 @@ Prompt controls:
 - `Enter`: send the current prompt.
 - `Up` / `Down`: navigate prompts sent during the current run.
 - `Ctrl+U`: clear the current prompt.
-- `Esc`: interrupt an active model response.
+- `Esc`: interrupt active work and pause a running goal.
 - `Ctrl+C`: quit.
 
 While a model call, tool run, model list, or login flow is active, the `working...` indicator animates.
@@ -40,6 +40,10 @@ Slash commands:
 - `/model auto` saves `model: auto`, so each OpenAI/ChatGPT request uses the first available entry from `preferred_models`.
 - `/reasoning [none|minimal|low|medium|high|xhigh]` shows or saves the OpenAI reasoning level.
 - `/fast [on|off|toggle]` toggles fast model preference for automatic model selection.
+- `/goal 30m <objective>` starts an autonomous goal with a time budget.
+- `/goal status` shows the current goal, its status, and the time remaining.
+- `/goal stop` interrupts the active goal and saves the remaining time.
+- `/goal resume` continues a stopped or blocked goal using its remaining time.
 - `/help` lists available commands.
 
 ## Requirements
@@ -153,6 +157,8 @@ If a summary fails, CodeGollm reports the failure and keeps the unprocessed hist
 `approved_tools` stores exact approved operations. Bash approvals are exact command strings. Write and edit approvals include the exact target path and proposed content/change.
 
 Each workspace gets a resumable session file at `.codegollm/session.json`. On startup, `codegollm` loads that file if present and resumes the previous conversation summary and message history.
+
+In goal mode, CodeGollm continues after intermediate replies until the model reports completion or a blocker, the budget expires, or you stop it. The budget includes time spent waiting for approval, and existing approval rules apply. You can enter `/goal status` and `/goal stop` while work is running or an approval is pending. The goal state is saved with the conversation. Use `/goal resume` to continue a stopped or blocked goal after reopening the workspace. An expired goal needs a new budget.
 
 When launched from another directory, `codegollm` uses that directory as the workspace root. It loads `config.yaml` from the current directory if present, otherwise from the directory containing the `codegollm` binary.
 

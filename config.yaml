@@ -20,6 +20,7 @@ chatgpt_issuer: https://auth.openai.com
 chatgpt_oauth_client_id:
 ollama_url: http://localhost:11434
 context_budget_tokens: 32000
+# Goal budgets are set in the TUI with /goal 30m <objective>.
 approved_tools: []
 system_prompt: |
   You are codegollm, a minimal local coding agent.
