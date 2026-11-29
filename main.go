@@ -35,7 +35,6 @@ const (
 	sessionFile                 = ".codegollm/session.json"
 	authProfilesFile            = "auth-profiles.json"
 	maxToolResultBytes          = 1024 * 1024
-	maxContextToolResultBytes   = 64 * 1024
 	providerOpenAI              = "openai"
 	providerOpenAICompat        = "openai-compat"
 	providerOpenAIChatGPT       = "openai-chatgpt"
@@ -49,23 +48,25 @@ const (
 )
 
 type Config struct {
-	Model                     string   `yaml:"model"`
-	Provider                  string   `yaml:"provider"`
-	AuthProfile               string   `yaml:"auth_profile"`
-	PreferredModels           []string `yaml:"preferred_models"`
-	ReasoningLevel            string   `yaml:"reasoning_level"`
-	IncludeReasoningInContext bool     `yaml:"include_reasoning_in_context"`
-	Fast                      bool     `yaml:"fast"`
-	OllamaURL                 string   `yaml:"ollama_url"`
-	OpenAIBaseURL             string   `yaml:"openai_base_url"`
-	OpenAIAPIKeyEnv           string   `yaml:"openai_api_key_env"`
-	ChatGPTIssuer             string   `yaml:"chatgpt_issuer"`
-	ChatGPTCodexBaseURL       string   `yaml:"chatgpt_codex_base_url"`
-	ChatGPTOAuthClientID      string   `yaml:"chatgpt_oauth_client_id"`
-	ChatGPTWorkspaceID        string   `yaml:"chatgpt_workspace_id"`
-	RecentHistoryMessages     int      `yaml:"recent_history_messages"`
-	ApprovedTools             []string `yaml:"approved_tools"`
-	SystemPrompt              string   `yaml:"system_prompt"`
+	Model                     string        `yaml:"model"`
+	Provider                  string        `yaml:"provider"`
+	AuthProfile               string        `yaml:"auth_profile"`
+	PreferredModels           []string      `yaml:"preferred_models"`
+	ReasoningLevel            string        `yaml:"reasoning_level"`
+	IncludeReasoningInContext bool          `yaml:"include_reasoning_in_context"`
+	Fast                      bool          `yaml:"fast"`
+	OllamaURL                 string        `yaml:"ollama_url"`
+	OpenAIBaseURL             string        `yaml:"openai_base_url"`
+	OpenAIAPIKeyEnv           string        `yaml:"openai_api_key_env"`
+	ChatGPTIssuer             string        `yaml:"chatgpt_issuer"`
+	ChatGPTCodexBaseURL       string        `yaml:"chatgpt_codex_base_url"`
+	ChatGPTOAuthClientID      string        `yaml:"chatgpt_oauth_client_id"`
+	ChatGPTWorkspaceID        string        `yaml:"chatgpt_workspace_id"`
+	ContextBudgetTokens       int           `yaml:"context_budget_tokens,omitempty"`
+	BashTimeout               time.Duration `yaml:"bash_timeout,omitempty"`
+	BashMaxTimeout            time.Duration `yaml:"bash_max_timeout,omitempty"`
+	ApprovedTools             []string      `yaml:"approved_tools"`
+	SystemPrompt              string        `yaml:"system_prompt"`
 }
 
 type AuthProfiles struct {
@@ -215,7 +216,7 @@ type responsesTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Parameters  map[string]any `json:"parameters,omitempty"`
-	Strict      bool           `json:"strict,omitempty"`
+	Strict      bool           `json:"strict"`
 }
 
 type responsesResponse struct {
@@ -255,11 +256,13 @@ type OpenAIModelsResponse struct {
 }
 
 type toolRequest struct {
-	Call    ToolCall
-	Name    string
-	Args    map[string]string
-	Preview string
-	Diff    string
+	Call            ToolCall
+	Name            string
+	Args            map[string]string
+	Preview         string
+	Diff            string
+	Timeout         time.Duration
+	ExtendedTimeout bool
 }
 
 type logLine struct {
@@ -271,6 +274,7 @@ type SessionState struct {
 	Messages       []ChatMessage `json:"messages"`
 	Summary        string        `json:"summary"`
 	SummaryThrough int           `json:"summary_through"`
+	Goal           *goalState    `json:"goal,omitempty"`
 	UpdatedAt      time.Time     `json:"updated_at"`
 }
 
@@ -286,6 +290,9 @@ type model struct {
 	messages         []ChatMessage
 	summary          string
 	summaryThrough   int
+	goal             *goalState
+	goalContext      context.Context
+	cancelGoal       context.CancelFunc
 	logs             []logLine
 	busy             bool
 	workingFrame     int
@@ -302,6 +309,7 @@ type model struct {
 	runID            int
 	cancel           context.CancelFunc
 	activeTool       *toolRequest
+	toolDone         <-chan struct{}
 	err              error
 }
 
@@ -315,10 +323,11 @@ type toolResultMsg struct {
 	result string
 }
 type summaryMsg struct {
-	runID   int
-	summary string
-	through int
-	err     error
+	runID        int
+	summary      string
+	through      int
+	contextRetry bool
+	err          error
 }
 type modelsMsg struct {
 	runID       int
@@ -387,19 +396,17 @@ func main() {
 	}}
 	var summary string
 	var summaryThrough int
+	var goal *goalState
 	logs := []logLine{{Kind: "system", Text: fmt.Sprintf("workspace: %s | provider: %s | model: %s | reasoning: %s | fast: %v", root, cfg.Provider, cfg.Model, cfg.ReasoningLevel, cfg.Fast)}}
 	logs = append(logs, envLogs...)
 	if session, err := loadSession(sessionPath); err == nil {
-		if len(session.Messages) > 0 {
-			messages = ensureSystemMessage(session.Messages, cfg.SystemPrompt)
-			var repaired int
-			messages, repaired = repairUnansweredToolCalls(messages)
-			if repaired > 0 {
-				logs = append(logs, logLine{Kind: "system", Text: fmt.Sprintf("repaired %d unanswered tool call(s) in saved session", repaired)})
-			}
+		var repaired int
+		messages, summaryThrough, repaired = restoreHistory(session, cfg.SystemPrompt)
+		if repaired > 0 {
+			logs = append(logs, logLine{Kind: "system", Text: fmt.Sprintf("repaired %d unanswered tool call(s) in saved session", repaired)})
 		}
 		summary = session.Summary
-		summaryThrough = session.SummaryThrough
+		goal = restoreGoal(session.Goal, time.Now())
 		logs = append(logs, logLine{Kind: "system", Text: "resumed session from " + sessionPath})
 	} else if !errors.Is(err, os.ErrNotExist) {
 		logs = append(logs, logLine{Kind: "error", Text: "could not load session: " + err.Error()})
@@ -415,11 +422,23 @@ func main() {
 		messages:         messages,
 		summary:          summary,
 		summaryThrough:   summaryThrough,
+		goal:             goal,
 		logs:             logs,
 	}
 	m = m.saveSession()
 
-	if _, err := tea.NewProgram(m).Run(); err != nil {
+	finalModel, err := tea.NewProgram(m).Run()
+	if final, ok := finalModel.(model); ok {
+		final = final.endSession()
+		if final.toolDone != nil {
+			// Give a cancelled tool time to terminate before the TUI process exits.
+			select {
+			case <-final.toolDone:
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "tui: %v\n", err)
 		os.Exit(1)
 	}
@@ -440,7 +459,9 @@ func loadConfig() (Config, string, error) {
 		ChatGPTIssuer:             defaultChatGPTIssuer,
 		ChatGPTCodexBaseURL:       defaultChatGPTCodexBaseURL,
 		ChatGPTOAuthClientID:      defaultChatGPTOAuthClient,
-		RecentHistoryMessages:     10,
+		ContextBudgetTokens:       defaultContextBudget,
+		BashTimeout:               defaultBashTimeout,
+		BashMaxTimeout:            defaultBashMaxTimeout,
 		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools.",
 	}
 	path := findConfigPath()
@@ -494,8 +515,11 @@ func loadConfig() (Config, string, error) {
 	if cfg.ChatGPTOAuthClientID == "" {
 		cfg.ChatGPTOAuthClientID = defaultChatGPTOAuthClient
 	}
-	if cfg.RecentHistoryMessages <= 0 {
-		cfg.RecentHistoryMessages = 10
+	if cfg.ContextBudgetTokens <= 0 {
+		return cfg, path, errors.New("context_budget_tokens must be positive")
+	}
+	if cfg.BashTimeout <= 0 || cfg.BashMaxTimeout < cfg.BashTimeout {
+		return cfg, path, errors.New("bash_timeout must be positive and no greater than bash_max_timeout")
 	}
 	return cfg, path, nil
 }
@@ -1389,7 +1413,17 @@ func saveSession(path string, state SessionState) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	file, err := os.CreateTemp(filepath.Dir(path), ".session-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	// Go's Windows implementation uses MoveFileEx with MOVEFILE_REPLACE_EXISTING.
+	return os.Rename(file.Name(), path)
 }
 
 func ensureSystemMessage(messages []ChatMessage, systemPrompt string) []ChatMessage {
@@ -1409,6 +1443,7 @@ func (m model) saveSession() model {
 		Messages:       m.messages,
 		Summary:        m.summary,
 		SummaryThrough: m.summaryThrough,
+		Goal:           m.goal,
 	}); err != nil {
 		m.logs = append(m.logs, logLine{Kind: "error", Text: "could not save session: " + err.Error()})
 	}
@@ -1416,7 +1451,13 @@ func (m model) saveSession() model {
 }
 
 func repairUnansweredToolCalls(messages []ChatMessage) ([]ChatMessage, int) {
+	out, repaired, _ := repairToolHistory(messages, 0, "tool call was not executed before the previous session ended")
+	return out, repaired
+}
+
+func repairToolHistory(messages []ChatMessage, through int, result string) ([]ChatMessage, int, int) {
 	repaired := 0
+	adjustedThrough := through
 	var out []ChatMessage
 	for i := 0; i < len(messages); i++ {
 		msg := messages[i]
@@ -1441,15 +1482,18 @@ func repairUnansweredToolCalls(messages []ChatMessage) ([]ChatMessage, int) {
 			}
 			out = append(out, ChatMessage{
 				Role:       "tool",
-				Content:    "tool call was not executed before the previous session ended",
+				Content:    result,
 				ToolName:   call.Function.Name,
 				ToolCallID: call.ID,
 			})
 			repaired++
+			if j < through {
+				adjustedThrough++
+			}
 		}
 		i = j - 1
 	}
-	return out, repaired
+	return out, repaired, adjustedThrough
 }
 
 func (m model) Init() tea.Cmd {
@@ -1463,7 +1507,12 @@ func workingTickCmd(runID int) tea.Cmd {
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.goalActive() && !time.Now().Before(m.goal.Deadline) {
+		m = m.finishGoal(goalExpired, "time budget expired")
+	}
 	switch msg := msg.(type) {
+	case goalDeadlineMsg:
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -1474,6 +1523,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.workingFrame++
 		return m, workingTickCmd(m.runID)
 	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" && len(m.modelChoices) == 0 {
+			return m.endSession(), tea.Quit
+		}
+		if m.goalActive() {
+			if updated, cmd, handled := m.handleGoalInput(msg); handled {
+				return updated, cmd
+			}
+		}
 		if m.steering != nil {
 			switch msg.String() {
 			case "enter":
@@ -1493,22 +1550,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					ToolName:   req.Name,
 					ToolCallID: req.Call.ID,
 				})
+				m = m.closeOutstandingCalls("tool call skipped after the user denied another call in this batch")
 				m.messages = append(m.messages, ChatMessage{
 					Role: "user",
 					Content: "Do not run the proposed tool call " + formatTool(req) + ". Instead: " + instruction +
 						". Continue using tools as needed.",
 				})
 				m = m.saveSession()
-				m, runID, ctx := m.beginRun(nil)
-				return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+				return m.advanceConversation(false)
 			case "esc":
 				m.pending = m.steering
 				m.steering = nil
 				m.input.SetValue("")
 				m.input.Placeholder = "Ask codegollm to change code..."
 				return m, nil
-			case "ctrl+c":
-				return m, tea.Quit
 			}
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(msg)
@@ -1569,8 +1624,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				req := *m.pending
 				m.pending = nil
 				m.logs = append(m.logs, logLine{Kind: "tool", Text: "approved " + formatTool(req)})
-				m, runID, ctx := m.beginRun(&req)
-				return m, tea.Batch(runToolCmd(ctx, m.root, req, runID), workingTickCmd(runID))
+				return m.beginTool(req)
 			case "a":
 				req := *m.pending
 				m.pending = nil
@@ -1582,8 +1636,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 				m.logs = append(m.logs, logLine{Kind: "tool", Text: "approved always " + formatTool(req)})
-				m, runID, ctx := m.beginRun(&req)
-				return m, tea.Batch(runToolCmd(ctx, m.root, req, runID), workingTickCmd(runID))
+				return m.beginTool(req)
 			case "n", "esc":
 				req := *m.pending
 				m.pending = nil
@@ -1593,17 +1646,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.input.Focus()
 				m.logs = append(m.logs, logLine{Kind: "system", Text: "denied approval; enter revised instruction"})
 				return m, nil
-			case "ctrl+c":
-				return m, tea.Quit
 			}
 			return m, nil
 		}
 		switch msg.String() {
-		case "ctrl+c":
-			return m, tea.Quit
 		case "esc":
 			if m.busy {
-				return m.interruptRun(), nil
+				if m.goalActive() {
+					return m.finishGoal(goalStopped, "interrupted by user"), nil
+				}
+				return m.interruptRun("interrupted by user").saveSession(), nil
 			}
 		case "ctrl+u":
 			m.input.SetValue("")
@@ -1635,8 +1687,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.messages = append(m.messages, ChatMessage{Role: "user", Content: prompt})
 			m.logs = append(m.logs, logLine{Kind: "user", Text: prompt})
 			m = m.saveSession()
-			m, runID, ctx := m.beginRun(nil)
-			return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+			return m.advanceConversation(false)
 		}
 	case assistantMsg:
 		var ok bool
@@ -1651,13 +1702,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.logs = append(m.logs, logLine{Kind: "assistant", Text: reasoning})
 		}
 		msg.msg = clearReasoningMetadata(msg.msg)
-		m.messages = append(m.messages, msg.msg)
+		assignToolCallIDs(msg.msg.ToolCalls, len(m.messages))
+		var outcome goalStatus
+		var reason string
+		if m.goalActive() && len(msg.msg.ToolCalls) == 0 {
+			msg.msg.Content, outcome, reason = goalReply(msg.msg.Content)
+		}
+		if outcome == "" || msg.msg.Content != "" {
+			m.messages = append(m.messages, msg.msg)
+		}
 		if msg.msg.Content != "" {
 			m.logs = append(m.logs, logLine{Kind: "assistant", Text: msg.msg.Content})
+		}
+		if outcome != "" {
+			return m.finishGoal(outcome, reason), nil
 		}
 		m = m.saveSession()
 		if len(msg.msg.ToolCalls) > 0 {
 			return m.handleNextToolCall()
+		}
+		if m.goalActive() {
+			return m.advanceConversation(false)
 		}
 		if shouldForceToolUse(msg.msg.Content) {
 			nudge := ChatMessage{
@@ -1673,11 +1738,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.messages = append(m.messages, nudge)
 			m.logs = append(m.logs, logLine{Kind: "system", Text: "prompted model to continue with tools"})
 			m = m.saveSession()
-			m.busy = true
-			m, runID, ctx := m.beginRun(nil)
-			return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+			return m.advanceConversation(false)
 		}
-		return m, m.maybeSummarizeCmd()
+		return m, nil
 	case toolResultMsg:
 		var ok bool
 		m, ok = m.finishRun(msg.runID)
@@ -1689,23 +1752,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.messages = append(m.messages, ChatMessage{Role: "tool", Content: msg.result, ToolName: msg.req.Name, ToolCallID: msg.req.Call.ID})
 		m.logs = append(m.logs, logLine{Kind: "tool", Text: previewContent(strings.TrimSpace(msg.result))})
 		m = m.saveSession()
-		if _, ok := m.nextUnansweredToolCall(); ok {
-			return m.handleNextToolCall()
-		}
-		m, runID, ctx := m.beginRun(nil)
-		return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+		return m.advanceConversation(false)
 	case summaryMsg:
-		if msg.runID != 0 && msg.runID != m.runID {
-			return m, nil
-		}
-		if msg.err != nil {
-			m.logs = append(m.logs, logLine{Kind: "error", Text: msg.err.Error()})
-		} else if msg.through > m.summaryThrough {
-			m.summary = msg.summary
-			m.summaryThrough = msg.through
-			m.logs = append(m.logs, logLine{Kind: "system", Text: "updated history summary"})
-			m = m.saveSession()
-		}
+		return m.applyCompaction(msg)
 	case modelsMsg:
 		var ok bool
 		m, ok = m.finishRun(msg.runID)
@@ -1748,15 +1797,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, nil
 		}
-		if isContextWindowError(msg.err) && !msg.contextRetry {
-			m.logs = append(m.logs, logLine{Kind: "system", Text: "context exceeded selected model; retrying with compact recent history"})
-			m.busy = true
-			m, runID, ctx := m.beginRun(nil)
-			return m, tea.Batch(callModelCmdWithRetryFlag(ctx, m.cfg, m.contextMessagesWithRecent(2), runID, true), workingTickCmd(runID))
+		if isContextWindowError(msg.err) {
+			if !msg.contextRetry && m.compactionThrough(true) > m.historyStart() {
+				m.logs = append(m.logs, logLine{Kind: "system", Text: "context exceeded selected model; compacting unprocessed history before retry"})
+				return m.advanceConversation(true)
+			}
+			msg.err = fmt.Errorf("model context limit exceeded with preserved history: %w", msg.err)
 		}
-		m.busy = false
-		m.err = msg.err
-		m.logs = append(m.logs, logLine{Kind: "error", Text: msg.err.Error()})
+		return m.failConversation(msg.err), nil
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
@@ -1768,6 +1816,9 @@ func (m model) View() string {
 	b.WriteString(titleStyle.Render("CodeGollm " + appVersion))
 	b.WriteString("\n")
 	b.WriteString(fmt.Sprintf("root: %s | provider: %s | model: %s | saved approvals: %d\n\n", m.root, m.cfg.Provider, m.cfg.Model, len(m.cfg.ApprovedTools)))
+	if m.goalActive() {
+		b.WriteString("Goal active | " + m.goal.remainingAt(time.Now()).Round(time.Second).String() + " left | /goal status or /goal stop\n\n")
+	}
 
 	maxLogs := 18
 	if len(m.modelChoices) > 0 {
@@ -1788,6 +1839,9 @@ func (m model) View() string {
 	} else if m.pending != nil {
 		help := "[y/enter] approve once  [a] always approve exact operation  [n/esc] deny and tell me what to do differently"
 		approval := "Approval required\n\n" + m.pending.Preview
+		if m.pending.Name == "bash" && m.goalActive() {
+			approval += "\nExecution also ends at the goal deadline."
+		}
 		if m.pending.Diff != "" {
 			approval += "\n\n" + renderDiff(m.pending.Diff)
 		}
@@ -2038,84 +2092,15 @@ func wrapParagraph(text string, width int) []string {
 	return lines
 }
 
-func (m model) contextMessages() []ChatMessage {
-	recent := m.cfg.RecentHistoryMessages
-	if recent <= 0 {
-		recent = 10
-	}
-	return m.contextMessagesWithRecent(recent)
-}
-
-func (m model) contextMessagesWithRecent(recent int) []ChatMessage {
-	if recent <= 0 {
-		recent = 2
-	}
-	context := []ChatMessage{{Role: "system", Content: m.cfg.SystemPrompt}}
-	if strings.TrimSpace(m.summary) != "" {
-		context = append(context, ChatMessage{
-			Role:    "system",
-			Content: "Conversation and workspace history summary:\n" + m.summary,
-		})
-	}
-	start := len(m.messages) - recent
-	if start < 1 {
-		start = 1
-	}
-	if start < m.summaryThrough {
-		start = m.summaryThrough
-	}
-	start = toolSafeContextStart(m.messages, start)
-	context = append(context, truncateToolMessagesForContext(m.messages[start:])...)
-	return context
-}
-
-func truncateToolMessagesForContext(messages []ChatMessage) []ChatMessage {
-	out := append([]ChatMessage(nil), messages...)
-	for i := range out {
-		if out[i].Role == "tool" {
-			out[i].Content = truncateWithMiddle(out[i].Content, maxContextToolResultBytes, "tool output")
-		}
-	}
-	return out
-}
-
-func toolSafeContextStart(messages []ChatMessage, start int) int {
-	if start <= 1 || start >= len(messages) {
-		return start
-	}
-	for i := start; i >= 1; i-- {
-		msg := messages[i]
-		if msg.Role == "assistant" || msg.Role == "user" {
-			if msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
-				return i
-			}
-			return start
-		}
-	}
-	return start
-}
-
-func (m model) maybeSummarizeCmd() tea.Cmd {
-	recent := m.cfg.RecentHistoryMessages
-	if recent <= 0 {
-		recent = 10
-	}
-	through := len(m.messages) - recent
-	if through <= 1 || through <= m.summaryThrough {
-		return nil
-	}
-	messages := append([]ChatMessage(nil), m.messages[1:through]...)
-	existing := m.summary
-	cfg := m.cfg
-	ctx := context.Background()
-	return summarizeCmd(ctx, cfg, existing, messages, through, 0)
-}
-
 func (m model) beginRun(active *toolRequest) (model, int, context.Context) {
 	if m.cancel != nil {
 		m.cancel()
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := context.Background()
+	if m.goalActive() {
+		parent = m.goalContext
+	}
+	ctx, cancel := context.WithCancel(parent)
 	m.runID++
 	m.cancel = cancel
 	m.activeTool = active
@@ -2136,34 +2121,47 @@ func (m model) finishRun(runID int) (model, bool) {
 	return m, true
 }
 
-func (m model) interruptRun() model {
+func (m model) interruptRun(reason string) model {
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
 	}
 	m.runID++
-	m.busy = false
 	if m.activeTool != nil {
-		req := *m.activeTool
-		m.messages = append(m.messages, ChatMessage{
-			Role:       "tool",
-			Content:    "tool call interrupted by user",
-			ToolName:   req.Name,
-			ToolCallID: req.Call.ID,
-		})
+		m.logs = append(m.logs, logLine{Kind: "system", Text: "interrupted " + formatTool(*m.activeTool)})
 		m.activeTool = nil
-		m.logs = append(m.logs, logLine{Kind: "system", Text: "interrupted " + formatTool(req)})
-		m = m.saveSession()
-		return m
+	} else if m.busy || m.pending != nil || m.steering != nil || !m.goalActive() {
+		m.logs = append(m.logs, logLine{Kind: "system", Text: "interrupted current response"})
 	}
-	m.logs = append(m.logs, logLine{Kind: "system", Text: "interrupted current response"})
-	return m.saveSession()
+	m.busy = false
+	if m.steering != nil {
+		m.input.Placeholder = "Ask codegollm to change code..."
+	}
+	m.pending = nil
+	m.steering = nil
+	return m.closeOutstandingCalls("tool call " + reason)
+}
+
+func (m model) closeOutstandingCalls(result string) model {
+	m.messages, _, m.summaryThrough = repairToolHistory(m.messages, m.summaryThrough, result)
+	return m
+}
+
+func (m model) endSession() model {
+	if m.goalActive() {
+		m = m.finishGoal(goalStopped, "session closed by user")
+	} else if m.busy || m.pending != nil || m.steering != nil {
+		m = m.interruptRun("interrupted because the session closed").saveSession()
+	}
+	return m
 }
 
 func (m model) handleSlashCommand(prompt string) (tea.Model, tea.Cmd) {
 	fields := strings.Fields(prompt)
 	cmd := fields[0]
 	switch cmd {
+	case "/goal":
+		return m.handleGoalCommand(prompt, fields)
 	case "/auth":
 		m.logs = append(m.logs, logLine{Kind: "system", Text: authStatus(m.cfg)})
 		return m, nil
@@ -2310,7 +2308,7 @@ func (m model) handleSlashCommand(prompt string) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "/help":
-		m.logs = append(m.logs, logLine{Kind: "system", Text: "commands: /auth, /login openai-chatgpt [profile] [workspace_id], /login openai-api-key [profile] [env], /logout [profile], /model, /model all, /model auto, /reasoning [none|minimal|low|medium|high|xhigh], /fast [on|off|toggle], /help"})
+		m.logs = append(m.logs, logLine{Kind: "system", Text: "commands: /auth, /login openai-chatgpt [profile] [workspace_id], /login openai-api-key [profile] [env], /logout [profile], /model, /model all, /model auto, /reasoning [none|minimal|low|medium|high|xhigh], /fast [on|off|toggle], /goal 30m <objective>, /goal status, /goal stop, /goal resume, /help"})
 		return m, nil
 	default:
 		m.logs = append(m.logs, logLine{Kind: "error", Text: "unknown command: " + cmd})
@@ -2368,6 +2366,9 @@ func (m model) prepareTool(call ToolCall) (toolRequest, error) {
 		}
 		req.Args["command"] = command
 		req.Preview = "$ " + req.Args["command"]
+		if err := m.cfg.configureBashTimeout(&req); err != nil {
+			return req, err
+		}
 	default:
 		return req, errors.New("unknown tool: " + req.Name)
 	}
@@ -2397,6 +2398,10 @@ func parseToolArgs(raw json.RawMessage) (map[string]string, error) {
 }
 
 func flattenArgs(prefix string, value any, out map[string]string) {
+	if prefix == "timeout" && value != nil {
+		out[prefix] = fmt.Sprint(value)
+		return
+	}
 	switch v := value.(type) {
 	case map[string]any:
 		for key, nested := range v {
@@ -2454,6 +2459,9 @@ func approvalKey(req toolRequest) string {
 	case "edit":
 		return "edit:" + req.Args["path"] + ":" + req.Args["old"] + "=>" + req.Args["new"]
 	case "bash":
+		if req.ExtendedTimeout {
+			return "bash-timeout:" + req.Timeout.String() + ":" + strings.TrimSpace(req.Args["command"])
+		}
 		return "bash:" + strings.TrimSpace(req.Args["command"])
 	default:
 		return req.Name + ":" + fmt.Sprint(req.Args)
@@ -2682,6 +2690,7 @@ func isContextWindowError(err error) bool {
 	text := strings.ToLower(err.Error())
 	return strings.Contains(text, "context window") ||
 		strings.Contains(text, "context length") ||
+		strings.Contains(text, "context_length_exceeded") ||
 		strings.Contains(text, "input exceeds") ||
 		strings.Contains(text, "maximum context")
 }
@@ -2689,19 +2698,18 @@ func isContextWindowError(err error) bool {
 func (m model) handleNextToolCall() (tea.Model, tea.Cmd) {
 	call, ok := m.nextUnansweredToolCall()
 	if !ok {
-		m, runID, ctx := m.beginRun(nil)
-		return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+		return m.requestModel(false)
 	}
 	req, err := m.prepareTool(call)
 	if err != nil {
 		rejected := reqFromCall(call)
 		result := fmt.Sprintf("tool rejected: %s. Tool %q must use valid JSON object arguments. Raw arguments: %s", err.Error(), rejected.Name, string(call.Function.Arguments))
-		return m, continueWithToolResult(rejected, result)
+		m, runID, _ := m.beginRun(nil)
+		return m, func() tea.Msg { return toolResultMsg{runID: runID, req: rejected, result: result} }
 	}
 	if req.Name == "read" || hasApproval(m.cfg.ApprovedTools, approvalKey(req)) {
 		m.logs = append(m.logs, logLine{Kind: "tool", Text: "running " + formatTool(req)})
-		m, runID, ctx := m.beginRun(&req)
-		return m, tea.Batch(runToolCmd(ctx, m.root, req, runID), workingTickCmd(runID))
+		return m.beginTool(req)
 	}
 	m.busy = false
 	m.pending = &req
@@ -2712,7 +2720,10 @@ func (m model) handleNextToolCall() (tea.Model, tea.Cmd) {
 func (m model) nextUnansweredToolCall() (ToolCall, bool) {
 	for i := len(m.messages) - 1; i >= 0; i-- {
 		msg := m.messages[i]
-		if msg.Role != "assistant" || len(msg.ToolCalls) == 0 {
+		if msg.Role == "user" || (msg.Role == "assistant" && len(msg.ToolCalls) == 0) {
+			break
+		}
+		if msg.Role != "assistant" {
 			continue
 		}
 		answered := map[string]bool{}
@@ -2734,78 +2745,13 @@ func (m model) nextUnansweredToolCall() (ToolCall, bool) {
 	return ToolCall{}, false
 }
 
-func continueWithToolResult(req toolRequest, result string) tea.Cmd {
-	return func() tea.Msg {
-		return toolResultMsg{req: req, result: result}
-	}
-}
-
-func callModelCmd(ctx context.Context, cfg Config, messages []ChatMessage, runID int) tea.Cmd {
-	return callModelCmdWithRetryFlag(ctx, cfg, messages, runID, false)
-}
-
-func callModelCmdWithRetryFlag(ctx context.Context, cfg Config, messages []ChatMessage, runID int, contextRetry bool) tea.Cmd {
+func callModelCmd(ctx context.Context, cfg Config, messages []ChatMessage, runID int, contextRetry bool) tea.Cmd {
 	return func() tea.Msg {
 		msg, err := callModel(ctx, cfg, messages, toolSchemas())
 		if err != nil {
 			return errMsg{runID: runID, err: err, contextRetry: contextRetry}
 		}
 		return assistantMsg{runID: runID, msg: msg}
-	}
-}
-
-func summarizeCmd(ctx context.Context, cfg Config, existing string, messages []ChatMessage, through int, runID int) tea.Cmd {
-	return func() tea.Msg {
-		var b strings.Builder
-		if strings.TrimSpace(existing) != "" {
-			b.WriteString("Existing summary:\n")
-			b.WriteString(existing)
-			b.WriteString("\n\n")
-		}
-		b.WriteString("Older messages to fold into the summary:\n")
-		for _, msg := range messages {
-			b.WriteString(formatMessageForSummary(msg))
-			b.WriteString("\n")
-		}
-		reqMessages := []ChatMessage{
-			{
-				Role: "system",
-				Content: strings.Join([]string{
-					"Summarize a coding-agent session for future context.",
-					"Keep it compact but preserve durable facts:",
-					"user goals and preferences",
-					"project/workspace state",
-					"files changed or discussed",
-					"commands run and important outcomes",
-					"open tasks, blockers, and current direction",
-					"Do not use Markdown tables or headings.",
-				}, "\n"),
-			},
-			{Role: "user", Content: b.String()},
-		}
-		msg, err := callModel(ctx, cfg, reqMessages, nil)
-		if err != nil {
-			return summaryMsg{runID: runID, through: through, err: fmt.Errorf("summary update failed: %w", err)}
-		}
-		return summaryMsg{runID: runID, summary: strings.TrimSpace(msg.Content), through: through}
-	}
-}
-
-func formatMessageForSummary(msg ChatMessage) string {
-	switch msg.Role {
-	case "assistant":
-		if len(msg.ToolCalls) > 0 {
-			var calls []string
-			for _, call := range msg.ToolCalls {
-				calls = append(calls, call.Function.Name+"("+string(call.Function.Arguments)+")")
-			}
-			return "assistant tool call: " + strings.Join(calls, "; ")
-		}
-		return "assistant: " + previewContent(msg.Content)
-	case "tool":
-		return "tool " + msg.ToolName + ": " + previewContent(msg.Content)
-	default:
-		return msg.Role + ": " + previewContent(msg.Content)
 	}
 }
 
@@ -3125,12 +3071,15 @@ func responsesTools(tools []ToolSchema) []responsesTool {
 	}
 	out := make([]responsesTool, 0, len(tools))
 	for _, tool := range tools {
+		params := tool.Function.Parameters
+		properties, _ := params["properties"].(map[string]any)
+		required, _ := params["required"].([]string)
 		out = append(out, responsesTool{
 			Type:        "function",
 			Name:        tool.Function.Name,
 			Description: tool.Function.Description,
-			Parameters:  tool.Function.Parameters,
-			Strict:      true,
+			Parameters:  params,
+			Strict:      len(required) == len(properties),
 		})
 	}
 	return out
@@ -3894,11 +3843,23 @@ func providerName(cfg Config) string {
 	return provider
 }
 
-func runToolCmd(ctx context.Context, root string, req toolRequest, runID int) tea.Cmd {
+func (m model) beginTool(req toolRequest) (tea.Model, tea.Cmd) {
+	m, runID, ctx := m.beginRun(&req)
+	done := make(chan struct{})
+	m.toolDone = done
+	return m, tea.Batch(runToolCmd(ctx, m.root, req, runID, done), workingTickCmd(runID))
+}
+
+func runToolCmd(ctx context.Context, root string, req toolRequest, runID int, done chan<- struct{}) tea.Cmd {
 	return func() tea.Msg {
+		defer close(done)
 		result, err := runTool(ctx, root, req)
 		if err != nil {
-			result = "error: " + err.Error()
+			if result != "" {
+				result = "error: " + err.Error() + "\n" + result
+			} else {
+				result = "error: " + err.Error()
+			}
 		}
 		result = truncateToolResult(result)
 		return toolResultMsg{runID: runID, req: req, result: result}
@@ -3921,6 +3882,9 @@ func runTool(ctx context.Context, root string, req toolRequest) (string, error) 
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return "", err
 		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if err := os.WriteFile(path, []byte(req.Args["content"]), 0644); err != nil {
 			return "", err
 		}
@@ -3941,23 +3905,15 @@ func runTool(ctx context.Context, root string, req toolRequest) (string, error) 
 			return "", errors.New("old text not found")
 		}
 		updated := strings.Replace(current, oldText, newText, 1)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if err := os.WriteFile(path, []byte(updated), 0644); err != nil {
 			return "", err
 		}
 		return "edited " + req.Args["path"], nil
 	case "bash":
-		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "bash", "-lc", req.Args["command"])
-		cmd.Dir = root
-		out, err := cmd.CombinedOutput()
-		if ctx.Err() == context.DeadlineExceeded {
-			return string(out), errors.New("command timed out")
-		}
-		if err != nil {
-			return string(out), fmt.Errorf("%w\n%s", err, string(out))
-		}
-		return string(out), nil
+		return runBash(ctx, root, req)
 	default:
 		return "", errors.New("unknown tool: " + req.Name)
 	}
@@ -4001,7 +3957,10 @@ func toolSchemas() []ToolSchema {
 		{Type: "function", Function: ToolFunctionSpec{
 			Name:        "bash",
 			Description: "Run a shell command from the workspace root.",
-			Parameters:  object(map[string]any{"command": stringProp("Command to run with bash -lc.")}, []string{"command"}),
+			Parameters: object(map[string]any{
+				"command": stringProp("Command to run with bash -lc."),
+				"timeout": stringProp("Optional execution timeout as a duration, e.g. 30s or 5m. Subject to the configured maximum and any active goal deadline."),
+			}, []string{"command"}),
 		}},
 	}
 }

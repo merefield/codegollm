@@ -18,7 +18,7 @@ Prompt controls:
 - `Enter`: send the current prompt.
 - `Up` / `Down`: navigate prompts sent during the current run.
 - `Ctrl+U`: clear the current prompt.
-- `Esc`: interrupt an active model response.
+- `Esc`: interrupt active work and pause a running goal.
 - `Ctrl+C`: quit.
 
 While a model call, tool run, model list, or login flow is active, the `working...` indicator animates.
@@ -40,6 +40,10 @@ Slash commands:
 - `/model auto` saves `model: auto`, so each OpenAI/ChatGPT request uses the first available entry from `preferred_models`.
 - `/reasoning [none|minimal|low|medium|high|xhigh]` shows or saves the OpenAI reasoning level.
 - `/fast [on|off|toggle]` toggles fast model preference for automatic model selection.
+- `/goal 30m <objective>` starts an autonomous goal with a time budget.
+- `/goal status` shows the current goal, its status, and the time remaining.
+- `/goal stop` interrupts the active goal and saves the remaining time.
+- `/goal resume` continues a stopped or blocked goal using its remaining time.
 - `/help` lists available commands.
 
 ## Requirements
@@ -79,6 +83,9 @@ include_reasoning_in_context: false
 fast: false
 openai_base_url: https://api.openai.com/v1
 openai_api_key_env: OPENAI_API_KEY
+context_budget_tokens: 32000
+bash_timeout: 2m
+bash_max_timeout: 30m
 ```
 
 Providers:
@@ -145,11 +152,17 @@ Set `model: auto` to choose the first available entry from `preferred_models` at
 
 `reasoning_level` is sent as Responses `reasoning.effort` for `openai` and `openai-chatgpt`, and as Chat Completions `reasoning_effort` for `openai-compat`. It is omitted for non-reasoning models such as GPT-4.1. For Ollama, any non-empty value other than `none` sends `think: true`. `none` is omitted for older reasoning models that do not support it, and unsupported `xhigh` requests are downgraded to `high`. Set `include_reasoning_in_context: true` to show returned Ollama thinking or OpenAI-style reasoning summaries as an assistant message before the assistant response and keep that message in future context. `fast: true` biases automatic model selection toward `mini` or `nano` models rather than sending provider-specific latency controls that may not be available on every account.
 
-`recent_history_messages` controls how many recent chat/tool messages are sent verbatim. Older messages are folded into a running summary so the agent keeps durable context without sending the whole session every turn. The default is `10`. Tool output is capped before it is stored and capped more tightly when sent back as model context. If a selected model still reports a context-window error, CodeGollm retries once with a compact recent-history tail.
+`context_budget_tokens` defaults to `32000`. It is an estimated input-token threshold covering instructions, tool definitions, and conversation history. Set it below your model's context window to leave space for its reply. When estimated input exceeds the threshold, including during a tool loop, CodeGollm folds newly eligible history into a running summary. The original and latest user requests stay verbatim, and a tool call stays with its results. The session file retains the stored transcript, including history covered by a summary. Tool results retain the existing 1 MiB output cap.
 
-`approved_tools` stores exact approved operations. Bash approvals are exact command strings. Write and edit approvals include the exact target path and proposed content/change.
+If a summary fails, CodeGollm reports the failure and keeps the unprocessed history. After a provider reports a context-window error, CodeGollm retries the request only if it can first compact the history successfully. Existing session summaries load automatically. The former `recent_history_messages` setting is ignored.
+
+`approved_tools` stores exact approved operations. Write and edit approvals include the exact target path and proposed content/change. Bash approvals match the exact command string. A timeout above either the configured default or the old two-minute limit requires a separate approval for that command and duration.
+
+`bash_timeout` defaults to `2m` and `bash_max_timeout` defaults to `30m`. Bash calls may request a timeout using a duration string such as `{"command":"go test ./...","timeout":"5m"}`. The requested duration must be positive and at most the configured maximum. The approval prompt shows the timeout. The goal deadline can end a command sooner, and `Esc` cancels an active command. On Unix, timeouts and cancellation terminate the command's process group.
 
 Each workspace gets a resumable session file at `.codegollm/session.json`. On startup, `codegollm` loads that file if present and resumes the previous conversation summary and message history.
+
+In goal mode, CodeGollm continues after intermediate replies until the model reports completion or a blocker, the budget expires, or you stop it. The budget includes time spent waiting for approval, and existing approval rules apply. You can enter `/goal status` and `/goal stop` while work is running or an approval is pending. The goal state is saved with the conversation. Use `/goal resume` to continue a stopped or blocked goal after reopening the workspace. An expired goal needs a new budget.
 
 When launched from another directory, `codegollm` uses that directory as the workspace root. It loads `config.yaml` from the current directory if present, otherwise from the directory containing the `codegollm` binary.
 

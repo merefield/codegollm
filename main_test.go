@@ -141,6 +141,9 @@ func TestLoadConfigDefaultsAndLegacyOllamaInference(t *testing.T) {
 		if cfg.IncludeReasoningInContext {
 			t.Fatalf("include reasoning default = true, want false")
 		}
+		if cfg.ContextBudgetTokens != defaultContextBudget {
+			t.Fatalf("context budget = %d, want %d", cfg.ContextBudgetTokens, defaultContextBudget)
+		}
 	})
 
 	t.Run("legacy ollama model", func(t *testing.T) {
@@ -941,7 +944,7 @@ func TestParseResponsesStreamDoesNotDuplicateReasoningSummaryDeltas(t *testing.T
 func TestAssistantMsgPublishesReasoningBeforeContentWhenConfigured(t *testing.T) {
 	sessionPath := filepath.Join(t.TempDir(), "session.json")
 	m := model{
-		cfg:         Config{SystemPrompt: "system", RecentHistoryMessages: 10, IncludeReasoningInContext: true},
+		cfg:         Config{SystemPrompt: "system", IncludeReasoningInContext: true},
 		sessionPath: sessionPath,
 		messages:    []ChatMessage{{Role: "system", Content: "system"}, {Role: "user", Content: "question"}},
 		busy:        true,
@@ -1065,16 +1068,15 @@ func TestSlashCommandsPersistReasoningFastAndModelAuto(t *testing.T) {
 	configPath := filepath.Join(dir, "config.yaml")
 	m := model{
 		cfg: Config{
-			Model:                 "gpt-4.1-mini",
-			Provider:              "openai",
-			AuthProfile:           defaultAuthProfile,
-			PreferredModels:       defaultPreferredModels(),
-			ReasoningLevel:        "medium",
-			RecentHistoryMessages: 10,
-			OpenAIBaseURL:         "https://api.openai.com/v1",
-			OpenAIAPIKeyEnv:       "OPENAI_API_KEY",
-			ChatGPTIssuer:         defaultChatGPTIssuer,
-			ChatGPTOAuthClientID:  defaultChatGPTOAuthClient,
+			Model:                "gpt-4.1-mini",
+			Provider:             "openai",
+			AuthProfile:          defaultAuthProfile,
+			PreferredModels:      defaultPreferredModels(),
+			ReasoningLevel:       "medium",
+			OpenAIBaseURL:        "https://api.openai.com/v1",
+			OpenAIAPIKeyEnv:      "OPENAI_API_KEY",
+			ChatGPTIssuer:        defaultChatGPTIssuer,
+			ChatGPTOAuthClientID: defaultChatGPTOAuthClient,
 		},
 		configPath:  configPath,
 		sessionPath: filepath.Join(dir, ".codegollm", "session.json"),
@@ -1133,10 +1135,9 @@ func TestSlashCommandsRejectInvalidReasoningAndFastValue(t *testing.T) {
 	dir := t.TempDir()
 	m := model{
 		cfg: Config{
-			Model:                 "gpt-4.1-mini",
-			Provider:              "openai",
-			ReasoningLevel:        "medium",
-			RecentHistoryMessages: 10,
+			Model:          "gpt-4.1-mini",
+			Provider:       "openai",
+			ReasoningLevel: "medium",
 		},
 		configPath:  filepath.Join(dir, "config.yaml"),
 		sessionPath: filepath.Join(dir, ".codegollm", "session.json"),
@@ -1180,9 +1181,9 @@ func loadConfigFromDir(t *testing.T, dir string) (Config, error) {
 	return cfg, err
 }
 
-func TestContextMessagesUsesSummaryAndRecentWindow(t *testing.T) {
+func TestContextMessagesPreservesObjectiveAndUnsummarizedHistory(t *testing.T) {
 	m := model{
-		cfg: Config{SystemPrompt: "system", RecentHistoryMessages: 2},
+		cfg: Config{SystemPrompt: "system", ContextBudgetTokens: 1},
 		messages: []ChatMessage{
 			{Role: "system", Content: "system"},
 			{Role: "user", Content: "old"},
@@ -1193,20 +1194,22 @@ func TestContextMessagesUsesSummaryAndRecentWindow(t *testing.T) {
 		summaryThrough: 2,
 	}
 	context := m.contextMessages()
-	if len(context) != 4 {
-		t.Fatalf("len(context) = %d, want 4: %#v", len(context), context)
+	if len(context) != 5 {
+		t.Fatalf("len(context) = %d, want 5: %#v", len(context), context)
 	}
 	if context[0].Content != "system" || !strings.Contains(context[1].Content, "summary") {
 		t.Fatalf("missing system or summary messages: %#v", context)
 	}
-	if context[2].Content != "middle" || context[3].Content != "new" {
+	if context[2].Content != "old" || context[3].Content != "middle" || context[4].Content != "new" {
 		t.Fatalf("unexpected recent messages: %#v", context)
 	}
 }
 
 func TestContextMessagesDoesNotStartWithOrphanToolResult(t *testing.T) {
 	m := model{
-		cfg: Config{SystemPrompt: "system", RecentHistoryMessages: 4},
+		cfg:            Config{SystemPrompt: "system"},
+		summary:        "legacy summary",
+		summaryThrough: 4,
 		messages: []ChatMessage{
 			{Role: "system", Content: "system"},
 			{Role: "user", Content: "old"},
@@ -1220,10 +1223,10 @@ func TestContextMessagesDoesNotStartWithOrphanToolResult(t *testing.T) {
 		},
 	}
 	context := m.contextMessages()
-	if context[1].Role != "assistant" || len(context[1].ToolCalls) != 2 {
+	if context[3].Role != "assistant" || len(context[3].ToolCalls) != 2 {
 		t.Fatalf("context should include assistant tool_calls before tool results: %#v", context)
 	}
-	if context[2].Role != "tool" || context[3].Role != "tool" {
+	if context[4].Role != "tool" || context[5].Role != "tool" {
 		t.Fatalf("context lost tool results: %#v", context)
 	}
 }
@@ -1344,7 +1347,33 @@ func TestSessionRoundTripAndSystemPromptRefresh(t *testing.T) {
 	}
 }
 
-func TestToolResultsAreTruncatedForStorageAndContext(t *testing.T) {
+func TestSessionRepeatedSaves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".codegollm", "session.json")
+	state := SessionState{
+		Messages: []ChatMessage{{Role: "user", Content: "Keep working"}},
+		Goal:     &goalState{Objective: "Keep working"},
+	}
+	for _, status := range []goalStatus{goalActive, goalStopped, goalCompleted} {
+		state.Goal.Status = status
+		state.Summary = "Goal " + string(status)
+		state.Messages = append(state.Messages, ChatMessage{Role: "assistant", Content: state.Summary})
+		state.SummaryThrough = len(state.Messages) - 1
+		if err := saveSession(path, state); err != nil {
+			t.Fatalf("save %s session: %v", status, err)
+		}
+		loaded, err := loadSession(path)
+		if err != nil {
+			t.Fatalf("load %s session: %v", status, err)
+		}
+		if loaded.Goal == nil || *loaded.Goal != *state.Goal || loaded.Summary != state.Summary ||
+			loaded.SummaryThrough != state.SummaryThrough || len(loaded.Messages) != len(state.Messages) ||
+			loaded.Messages[len(loaded.Messages)-1].Content != state.Summary {
+			t.Fatalf("%s session did not preserve current state: %#v", status, loaded)
+		}
+	}
+}
+
+func TestToolResultsUseSameOutputInStorageAndLiveContext(t *testing.T) {
 	large := strings.Repeat("a", maxToolResultBytes+2048)
 	truncated := truncateToolResult(large)
 	if len(truncated) >= len(large) {
@@ -1362,7 +1391,7 @@ func TestToolResultsAreTruncatedForStorageAndContext(t *testing.T) {
 		runID:       1,
 		busy:        true,
 		sessionPath: filepath.Join(t.TempDir(), ".codegollm", "session.json"),
-		cfg:         Config{SystemPrompt: "system", RecentHistoryMessages: 10},
+		cfg:         Config{SystemPrompt: "system"},
 		messages: []ChatMessage{
 			{Role: "system", Content: "system"},
 			{Role: "assistant", ToolCalls: []ToolCall{req.Call}},
@@ -1376,8 +1405,8 @@ func TestToolResultsAreTruncatedForStorageAndContext(t *testing.T) {
 
 	context := got.contextMessages()
 	for _, msg := range context {
-		if msg.Role == "tool" && len(msg.Content) >= len(large) {
-			t.Fatal("context contains oversized tool result")
+		if msg.Role == "tool" && msg.Content != got.messages[2].Content {
+			t.Fatal("context shortened an unsummarized tool result")
 		}
 	}
 }
