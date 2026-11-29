@@ -35,7 +35,6 @@ const (
 	sessionFile                 = ".codegollm/session.json"
 	authProfilesFile            = "auth-profiles.json"
 	maxToolResultBytes          = 1024 * 1024
-	maxContextToolResultBytes   = 64 * 1024
 	providerOpenAI              = "openai"
 	providerOpenAICompat        = "openai-compat"
 	providerOpenAIChatGPT       = "openai-chatgpt"
@@ -63,7 +62,7 @@ type Config struct {
 	ChatGPTCodexBaseURL       string   `yaml:"chatgpt_codex_base_url"`
 	ChatGPTOAuthClientID      string   `yaml:"chatgpt_oauth_client_id"`
 	ChatGPTWorkspaceID        string   `yaml:"chatgpt_workspace_id"`
-	RecentHistoryMessages     int      `yaml:"recent_history_messages"`
+	ContextBudgetTokens       int      `yaml:"context_budget_tokens,omitempty"`
 	ApprovedTools             []string `yaml:"approved_tools"`
 	SystemPrompt              string   `yaml:"system_prompt"`
 }
@@ -315,10 +314,11 @@ type toolResultMsg struct {
 	result string
 }
 type summaryMsg struct {
-	runID   int
-	summary string
-	through int
-	err     error
+	runID        int
+	summary      string
+	through      int
+	contextRetry bool
+	err          error
 }
 type modelsMsg struct {
 	runID       int
@@ -390,16 +390,12 @@ func main() {
 	logs := []logLine{{Kind: "system", Text: fmt.Sprintf("workspace: %s | provider: %s | model: %s | reasoning: %s | fast: %v", root, cfg.Provider, cfg.Model, cfg.ReasoningLevel, cfg.Fast)}}
 	logs = append(logs, envLogs...)
 	if session, err := loadSession(sessionPath); err == nil {
-		if len(session.Messages) > 0 {
-			messages = ensureSystemMessage(session.Messages, cfg.SystemPrompt)
-			var repaired int
-			messages, repaired = repairUnansweredToolCalls(messages)
-			if repaired > 0 {
-				logs = append(logs, logLine{Kind: "system", Text: fmt.Sprintf("repaired %d unanswered tool call(s) in saved session", repaired)})
-			}
+		var repaired int
+		messages, summaryThrough, repaired = restoreHistory(session, cfg.SystemPrompt)
+		if repaired > 0 {
+			logs = append(logs, logLine{Kind: "system", Text: fmt.Sprintf("repaired %d unanswered tool call(s) in saved session", repaired)})
 		}
 		summary = session.Summary
-		summaryThrough = session.SummaryThrough
 		logs = append(logs, logLine{Kind: "system", Text: "resumed session from " + sessionPath})
 	} else if !errors.Is(err, os.ErrNotExist) {
 		logs = append(logs, logLine{Kind: "error", Text: "could not load session: " + err.Error()})
@@ -440,7 +436,7 @@ func loadConfig() (Config, string, error) {
 		ChatGPTIssuer:             defaultChatGPTIssuer,
 		ChatGPTCodexBaseURL:       defaultChatGPTCodexBaseURL,
 		ChatGPTOAuthClientID:      defaultChatGPTOAuthClient,
-		RecentHistoryMessages:     10,
+		ContextBudgetTokens:       defaultContextBudget,
 		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools.",
 	}
 	path := findConfigPath()
@@ -494,8 +490,8 @@ func loadConfig() (Config, string, error) {
 	if cfg.ChatGPTOAuthClientID == "" {
 		cfg.ChatGPTOAuthClientID = defaultChatGPTOAuthClient
 	}
-	if cfg.RecentHistoryMessages <= 0 {
-		cfg.RecentHistoryMessages = 10
+	if cfg.ContextBudgetTokens <= 0 {
+		return cfg, path, errors.New("context_budget_tokens must be positive")
 	}
 	return cfg, path, nil
 }
@@ -1389,7 +1385,16 @@ func saveSession(path string, state SessionState) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	file, err := os.CreateTemp(filepath.Dir(path), ".session-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func ensureSystemMessage(messages []ChatMessage, systemPrompt string) []ChatMessage {
@@ -1416,7 +1421,13 @@ func (m model) saveSession() model {
 }
 
 func repairUnansweredToolCalls(messages []ChatMessage) ([]ChatMessage, int) {
+	out, repaired, _ := repairToolHistory(messages, 0, "tool call was not executed before the previous session ended")
+	return out, repaired
+}
+
+func repairToolHistory(messages []ChatMessage, through int, result string) ([]ChatMessage, int, int) {
 	repaired := 0
+	adjustedThrough := through
 	var out []ChatMessage
 	for i := 0; i < len(messages); i++ {
 		msg := messages[i]
@@ -1441,15 +1452,18 @@ func repairUnansweredToolCalls(messages []ChatMessage) ([]ChatMessage, int) {
 			}
 			out = append(out, ChatMessage{
 				Role:       "tool",
-				Content:    "tool call was not executed before the previous session ended",
+				Content:    result,
 				ToolName:   call.Function.Name,
 				ToolCallID: call.ID,
 			})
 			repaired++
+			if j < through {
+				adjustedThrough++
+			}
 		}
 		i = j - 1
 	}
-	return out, repaired
+	return out, repaired, adjustedThrough
 }
 
 func (m model) Init() tea.Cmd {
@@ -1474,6 +1488,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.workingFrame++
 		return m, workingTickCmd(m.runID)
 	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" && len(m.modelChoices) == 0 {
+			return m, tea.Quit
+		}
 		if m.steering != nil {
 			switch msg.String() {
 			case "enter":
@@ -1493,22 +1510,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					ToolName:   req.Name,
 					ToolCallID: req.Call.ID,
 				})
+				m = m.closeOutstandingCalls("tool call skipped after the user denied another call in this batch")
 				m.messages = append(m.messages, ChatMessage{
 					Role: "user",
 					Content: "Do not run the proposed tool call " + formatTool(req) + ". Instead: " + instruction +
 						". Continue using tools as needed.",
 				})
 				m = m.saveSession()
-				m, runID, ctx := m.beginRun(nil)
-				return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+				return m.advanceConversation(false)
 			case "esc":
 				m.pending = m.steering
 				m.steering = nil
 				m.input.SetValue("")
 				m.input.Placeholder = "Ask codegollm to change code..."
 				return m, nil
-			case "ctrl+c":
-				return m, tea.Quit
 			}
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(msg)
@@ -1593,17 +1608,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.input.Focus()
 				m.logs = append(m.logs, logLine{Kind: "system", Text: "denied approval; enter revised instruction"})
 				return m, nil
-			case "ctrl+c":
-				return m, tea.Quit
 			}
 			return m, nil
 		}
 		switch msg.String() {
-		case "ctrl+c":
-			return m, tea.Quit
 		case "esc":
 			if m.busy {
-				return m.interruptRun(), nil
+				return m.interruptRun("interrupted by user").saveSession(), nil
 			}
 		case "ctrl+u":
 			m.input.SetValue("")
@@ -1635,8 +1646,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.messages = append(m.messages, ChatMessage{Role: "user", Content: prompt})
 			m.logs = append(m.logs, logLine{Kind: "user", Text: prompt})
 			m = m.saveSession()
-			m, runID, ctx := m.beginRun(nil)
-			return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+			return m.advanceConversation(false)
 		}
 	case assistantMsg:
 		var ok bool
@@ -1651,6 +1661,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.logs = append(m.logs, logLine{Kind: "assistant", Text: reasoning})
 		}
 		msg.msg = clearReasoningMetadata(msg.msg)
+		assignToolCallIDs(msg.msg.ToolCalls, len(m.messages))
 		m.messages = append(m.messages, msg.msg)
 		if msg.msg.Content != "" {
 			m.logs = append(m.logs, logLine{Kind: "assistant", Text: msg.msg.Content})
@@ -1673,11 +1684,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.messages = append(m.messages, nudge)
 			m.logs = append(m.logs, logLine{Kind: "system", Text: "prompted model to continue with tools"})
 			m = m.saveSession()
-			m.busy = true
-			m, runID, ctx := m.beginRun(nil)
-			return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+			return m.advanceConversation(false)
 		}
-		return m, m.maybeSummarizeCmd()
+		return m, nil
 	case toolResultMsg:
 		var ok bool
 		m, ok = m.finishRun(msg.runID)
@@ -1689,23 +1698,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.messages = append(m.messages, ChatMessage{Role: "tool", Content: msg.result, ToolName: msg.req.Name, ToolCallID: msg.req.Call.ID})
 		m.logs = append(m.logs, logLine{Kind: "tool", Text: previewContent(strings.TrimSpace(msg.result))})
 		m = m.saveSession()
-		if _, ok := m.nextUnansweredToolCall(); ok {
-			return m.handleNextToolCall()
-		}
-		m, runID, ctx := m.beginRun(nil)
-		return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+		return m.advanceConversation(false)
 	case summaryMsg:
-		if msg.runID != 0 && msg.runID != m.runID {
-			return m, nil
-		}
-		if msg.err != nil {
-			m.logs = append(m.logs, logLine{Kind: "error", Text: msg.err.Error()})
-		} else if msg.through > m.summaryThrough {
-			m.summary = msg.summary
-			m.summaryThrough = msg.through
-			m.logs = append(m.logs, logLine{Kind: "system", Text: "updated history summary"})
-			m = m.saveSession()
-		}
+		return m.applyCompaction(msg)
 	case modelsMsg:
 		var ok bool
 		m, ok = m.finishRun(msg.runID)
@@ -1748,15 +1743,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, nil
 		}
-		if isContextWindowError(msg.err) && !msg.contextRetry {
-			m.logs = append(m.logs, logLine{Kind: "system", Text: "context exceeded selected model; retrying with compact recent history"})
-			m.busy = true
-			m, runID, ctx := m.beginRun(nil)
-			return m, tea.Batch(callModelCmdWithRetryFlag(ctx, m.cfg, m.contextMessagesWithRecent(2), runID, true), workingTickCmd(runID))
+		if isContextWindowError(msg.err) {
+			if !msg.contextRetry && m.compactionThrough(true) > m.historyStart() {
+				m.logs = append(m.logs, logLine{Kind: "system", Text: "context exceeded selected model; compacting unprocessed history before retry"})
+				return m.advanceConversation(true)
+			}
+			msg.err = fmt.Errorf("model context limit exceeded with preserved history: %w", msg.err)
 		}
-		m.busy = false
-		m.err = msg.err
-		m.logs = append(m.logs, logLine{Kind: "error", Text: msg.err.Error()})
+		return m.failConversation(msg.err), nil
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
@@ -2038,79 +2032,6 @@ func wrapParagraph(text string, width int) []string {
 	return lines
 }
 
-func (m model) contextMessages() []ChatMessage {
-	recent := m.cfg.RecentHistoryMessages
-	if recent <= 0 {
-		recent = 10
-	}
-	return m.contextMessagesWithRecent(recent)
-}
-
-func (m model) contextMessagesWithRecent(recent int) []ChatMessage {
-	if recent <= 0 {
-		recent = 2
-	}
-	context := []ChatMessage{{Role: "system", Content: m.cfg.SystemPrompt}}
-	if strings.TrimSpace(m.summary) != "" {
-		context = append(context, ChatMessage{
-			Role:    "system",
-			Content: "Conversation and workspace history summary:\n" + m.summary,
-		})
-	}
-	start := len(m.messages) - recent
-	if start < 1 {
-		start = 1
-	}
-	if start < m.summaryThrough {
-		start = m.summaryThrough
-	}
-	start = toolSafeContextStart(m.messages, start)
-	context = append(context, truncateToolMessagesForContext(m.messages[start:])...)
-	return context
-}
-
-func truncateToolMessagesForContext(messages []ChatMessage) []ChatMessage {
-	out := append([]ChatMessage(nil), messages...)
-	for i := range out {
-		if out[i].Role == "tool" {
-			out[i].Content = truncateWithMiddle(out[i].Content, maxContextToolResultBytes, "tool output")
-		}
-	}
-	return out
-}
-
-func toolSafeContextStart(messages []ChatMessage, start int) int {
-	if start <= 1 || start >= len(messages) {
-		return start
-	}
-	for i := start; i >= 1; i-- {
-		msg := messages[i]
-		if msg.Role == "assistant" || msg.Role == "user" {
-			if msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
-				return i
-			}
-			return start
-		}
-	}
-	return start
-}
-
-func (m model) maybeSummarizeCmd() tea.Cmd {
-	recent := m.cfg.RecentHistoryMessages
-	if recent <= 0 {
-		recent = 10
-	}
-	through := len(m.messages) - recent
-	if through <= 1 || through <= m.summaryThrough {
-		return nil
-	}
-	messages := append([]ChatMessage(nil), m.messages[1:through]...)
-	existing := m.summary
-	cfg := m.cfg
-	ctx := context.Background()
-	return summarizeCmd(ctx, cfg, existing, messages, through, 0)
-}
-
 func (m model) beginRun(active *toolRequest) (model, int, context.Context) {
 	if m.cancel != nil {
 		m.cancel()
@@ -2136,28 +2057,30 @@ func (m model) finishRun(runID int) (model, bool) {
 	return m, true
 }
 
-func (m model) interruptRun() model {
+func (m model) interruptRun(reason string) model {
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
 	}
 	m.runID++
-	m.busy = false
 	if m.activeTool != nil {
-		req := *m.activeTool
-		m.messages = append(m.messages, ChatMessage{
-			Role:       "tool",
-			Content:    "tool call interrupted by user",
-			ToolName:   req.Name,
-			ToolCallID: req.Call.ID,
-		})
+		m.logs = append(m.logs, logLine{Kind: "system", Text: "interrupted " + formatTool(*m.activeTool)})
 		m.activeTool = nil
-		m.logs = append(m.logs, logLine{Kind: "system", Text: "interrupted " + formatTool(req)})
-		m = m.saveSession()
-		return m
+	} else {
+		m.logs = append(m.logs, logLine{Kind: "system", Text: "interrupted current response"})
 	}
-	m.logs = append(m.logs, logLine{Kind: "system", Text: "interrupted current response"})
-	return m.saveSession()
+	m.busy = false
+	if m.steering != nil {
+		m.input.Placeholder = "Ask codegollm to change code..."
+	}
+	m.pending = nil
+	m.steering = nil
+	return m.closeOutstandingCalls("tool call " + reason)
+}
+
+func (m model) closeOutstandingCalls(result string) model {
+	m.messages, _, m.summaryThrough = repairToolHistory(m.messages, m.summaryThrough, result)
+	return m
 }
 
 func (m model) handleSlashCommand(prompt string) (tea.Model, tea.Cmd) {
@@ -2682,6 +2605,7 @@ func isContextWindowError(err error) bool {
 	text := strings.ToLower(err.Error())
 	return strings.Contains(text, "context window") ||
 		strings.Contains(text, "context length") ||
+		strings.Contains(text, "context_length_exceeded") ||
 		strings.Contains(text, "input exceeds") ||
 		strings.Contains(text, "maximum context")
 }
@@ -2689,14 +2613,14 @@ func isContextWindowError(err error) bool {
 func (m model) handleNextToolCall() (tea.Model, tea.Cmd) {
 	call, ok := m.nextUnansweredToolCall()
 	if !ok {
-		m, runID, ctx := m.beginRun(nil)
-		return m, tea.Batch(callModelCmd(ctx, m.cfg, m.contextMessages(), runID), workingTickCmd(runID))
+		return m.requestModel(false)
 	}
 	req, err := m.prepareTool(call)
 	if err != nil {
 		rejected := reqFromCall(call)
 		result := fmt.Sprintf("tool rejected: %s. Tool %q must use valid JSON object arguments. Raw arguments: %s", err.Error(), rejected.Name, string(call.Function.Arguments))
-		return m, continueWithToolResult(rejected, result)
+		m, runID, _ := m.beginRun(nil)
+		return m, func() tea.Msg { return toolResultMsg{runID: runID, req: rejected, result: result} }
 	}
 	if req.Name == "read" || hasApproval(m.cfg.ApprovedTools, approvalKey(req)) {
 		m.logs = append(m.logs, logLine{Kind: "tool", Text: "running " + formatTool(req)})
@@ -2712,7 +2636,10 @@ func (m model) handleNextToolCall() (tea.Model, tea.Cmd) {
 func (m model) nextUnansweredToolCall() (ToolCall, bool) {
 	for i := len(m.messages) - 1; i >= 0; i-- {
 		msg := m.messages[i]
-		if msg.Role != "assistant" || len(msg.ToolCalls) == 0 {
+		if msg.Role == "user" || (msg.Role == "assistant" && len(msg.ToolCalls) == 0) {
+			break
+		}
+		if msg.Role != "assistant" {
 			continue
 		}
 		answered := map[string]bool{}
@@ -2734,78 +2661,13 @@ func (m model) nextUnansweredToolCall() (ToolCall, bool) {
 	return ToolCall{}, false
 }
 
-func continueWithToolResult(req toolRequest, result string) tea.Cmd {
-	return func() tea.Msg {
-		return toolResultMsg{req: req, result: result}
-	}
-}
-
-func callModelCmd(ctx context.Context, cfg Config, messages []ChatMessage, runID int) tea.Cmd {
-	return callModelCmdWithRetryFlag(ctx, cfg, messages, runID, false)
-}
-
-func callModelCmdWithRetryFlag(ctx context.Context, cfg Config, messages []ChatMessage, runID int, contextRetry bool) tea.Cmd {
+func callModelCmd(ctx context.Context, cfg Config, messages []ChatMessage, runID int, contextRetry bool) tea.Cmd {
 	return func() tea.Msg {
 		msg, err := callModel(ctx, cfg, messages, toolSchemas())
 		if err != nil {
 			return errMsg{runID: runID, err: err, contextRetry: contextRetry}
 		}
 		return assistantMsg{runID: runID, msg: msg}
-	}
-}
-
-func summarizeCmd(ctx context.Context, cfg Config, existing string, messages []ChatMessage, through int, runID int) tea.Cmd {
-	return func() tea.Msg {
-		var b strings.Builder
-		if strings.TrimSpace(existing) != "" {
-			b.WriteString("Existing summary:\n")
-			b.WriteString(existing)
-			b.WriteString("\n\n")
-		}
-		b.WriteString("Older messages to fold into the summary:\n")
-		for _, msg := range messages {
-			b.WriteString(formatMessageForSummary(msg))
-			b.WriteString("\n")
-		}
-		reqMessages := []ChatMessage{
-			{
-				Role: "system",
-				Content: strings.Join([]string{
-					"Summarize a coding-agent session for future context.",
-					"Keep it compact but preserve durable facts:",
-					"user goals and preferences",
-					"project/workspace state",
-					"files changed or discussed",
-					"commands run and important outcomes",
-					"open tasks, blockers, and current direction",
-					"Do not use Markdown tables or headings.",
-				}, "\n"),
-			},
-			{Role: "user", Content: b.String()},
-		}
-		msg, err := callModel(ctx, cfg, reqMessages, nil)
-		if err != nil {
-			return summaryMsg{runID: runID, through: through, err: fmt.Errorf("summary update failed: %w", err)}
-		}
-		return summaryMsg{runID: runID, summary: strings.TrimSpace(msg.Content), through: through}
-	}
-}
-
-func formatMessageForSummary(msg ChatMessage) string {
-	switch msg.Role {
-	case "assistant":
-		if len(msg.ToolCalls) > 0 {
-			var calls []string
-			for _, call := range msg.ToolCalls {
-				calls = append(calls, call.Function.Name+"("+string(call.Function.Arguments)+")")
-			}
-			return "assistant tool call: " + strings.Join(calls, "; ")
-		}
-		return "assistant: " + previewContent(msg.Content)
-	case "tool":
-		return "tool " + msg.ToolName + ": " + previewContent(msg.Content)
-	default:
-		return msg.Role + ": " + previewContent(msg.Content)
 	}
 }
 

@@ -79,6 +79,7 @@ include_reasoning_in_context: false
 fast: false
 openai_base_url: https://api.openai.com/v1
 openai_api_key_env: OPENAI_API_KEY
+context_budget_tokens: 32000
 ```
 
 Providers:
@@ -145,7 +146,9 @@ Set `model: auto` to choose the first available entry from `preferred_models` at
 
 `reasoning_level` is sent as Responses `reasoning.effort` for `openai` and `openai-chatgpt`, and as Chat Completions `reasoning_effort` for `openai-compat`. It is omitted for non-reasoning models such as GPT-4.1. For Ollama, any non-empty value other than `none` sends `think: true`. `none` is omitted for older reasoning models that do not support it, and unsupported `xhigh` requests are downgraded to `high`. Set `include_reasoning_in_context: true` to show returned Ollama thinking or OpenAI-style reasoning summaries as an assistant message before the assistant response and keep that message in future context. `fast: true` biases automatic model selection toward `mini` or `nano` models rather than sending provider-specific latency controls that may not be available on every account.
 
-`recent_history_messages` controls how many recent chat/tool messages are sent verbatim. Older messages are folded into a running summary so the agent keeps durable context without sending the whole session every turn. The default is `10`. Tool output is capped before it is stored and capped more tightly when sent back as model context. If a selected model still reports a context-window error, CodeGollm retries once with a compact recent-history tail.
+`context_budget_tokens` defaults to `32000`. It is an estimated input-token threshold covering instructions, tool definitions, and conversation history. Set it below your model's context window to leave space for its reply. When estimated input exceeds the threshold, including during a tool loop, CodeGollm folds newly eligible history into a running summary. The original and latest user requests stay verbatim, and a tool call stays with its results. The session file retains the stored transcript, including history covered by a summary. Tool results retain the existing 1 MiB output cap.
+
+If a summary fails, CodeGollm reports the failure and keeps the unprocessed history. After a provider reports a context-window error, CodeGollm retries the request only if it can first compact the history successfully. Existing session summaries load automatically. The former `recent_history_messages` setting is ignored.
 
 `approved_tools` stores exact approved operations. Bash approvals are exact command strings. Write and edit approvals include the exact target path and proposed content/change.
 

@@ -19,7 +19,7 @@ openai_api_key_env: OPENAI_API_KEY
 chatgpt_issuer: https://auth.openai.com
 chatgpt_oauth_client_id:
 ollama_url: http://localhost:11434
-recent_history_messages: 10
+context_budget_tokens: 32000
 approved_tools: []
 system_prompt: |
   You are codegollm, a minimal local coding agent.
