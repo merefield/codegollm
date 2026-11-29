@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestGoalAutomaticallyContinuesAndRecognizesFinalOutcome(t *testing.T) {
@@ -76,11 +76,16 @@ func TestGoalStatusStopAndResumeWhileAwaitingApproval(t *testing.T) {
 		t.Fatal("goal bypassed the standard approval prompt")
 	}
 	for _, prompt := range []string{"/goal status", "/goal stop"} {
-		for _, key := range prompt {
-			updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{key}})
+		if prompt == "/goal stop" {
+			updated, _ = m.Update(tea.PasteMsg{Content: prompt})
 			m = updated.(model)
+		} else {
+			for _, key := range prompt {
+				updated, _ = m.Update(tea.KeyPressMsg{Code: key, Text: string(key)})
+				m = updated.(model)
+			}
 		}
-		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 		m = updated.(model)
 		if prompt == "/goal status" && (m.pending == nil || !strings.Contains(m.logs[len(m.logs)-1].Text, "goal active")) {
 			t.Fatalf("status changed approval or did not report goal: %#v", m.logs)

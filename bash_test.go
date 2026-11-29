@@ -26,7 +26,7 @@ func TestBashTimeoutConfigAndApproval(t *testing.T) {
 		t.Fatalf("extended timeout inherited existing approval: %#v, %v", long, err)
 	}
 	m.pending = &long
-	if !strings.Contains(m.View(), "Extended timeout 5m0s") {
+	if !strings.Contains(m.View().Content, "Extended timeout 5m0s") {
 		t.Fatal("approval does not show the extended timeout")
 	}
 	m.cfg.BashTimeout = 5 * time.Minute

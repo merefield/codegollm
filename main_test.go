@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func TestCleanPathRejectsEscapes(t *testing.T) {
@@ -203,8 +205,21 @@ func TestCLIOverrides(t *testing.T) {
 	}
 }
 
+func isolateAuthConfig(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	switch runtime.GOOS {
+	case "darwin":
+		t.Setenv("HOME", dir)
+	case "windows":
+		t.Setenv("APPDATA", dir)
+	default:
+		t.Setenv("XDG_CONFIG_HOME", dir)
+	}
+}
+
 func TestAuthProfilesRoundTripAndResolveEnvKey(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAuthConfig(t)
 	t.Setenv("CODEGOLLM_TEST_OPENAI_KEY", "sk-test")
 
 	if err := registerEnvAPIKeyProfile("test-profile", "CODEGOLLM_TEST_OPENAI_KEY"); err != nil {
@@ -238,7 +253,7 @@ func TestAuthProfilesRoundTripAndResolveEnvKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("auth store mode = %v, want 0600", info.Mode().Perm())
 	}
 
@@ -433,14 +448,14 @@ func TestModelPickerScrollsCursorIntoView(t *testing.T) {
 	if start != 6 || end != 12 {
 		t.Fatalf("visible range = %d:%d, want 6:12", start, end)
 	}
-	view := m.View()
+	view := m.View().Content
 	if !strings.Contains(view, "model-11") || strings.Contains(view, "model-0") {
 		t.Fatalf("picker view did not scroll as expected:\n%s", view)
 	}
 }
 
 func TestListOpenAIModelsUsesAuthAndFilters(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAuthConfig(t)
 	if err := saveAuthProfiles(AuthProfiles{Profiles: map[string]AuthProfile{
 		"test": {Provider: "openai-compat", AuthType: "api_key", APIKey: "sk-test"},
 	}}); err != nil {
@@ -476,7 +491,7 @@ func TestListOpenAIModelsUsesAuthAndFilters(t *testing.T) {
 }
 
 func TestListProviderModelsUsesLocalCodexModelsForChatGPTOAuth(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAuthConfig(t)
 	if err := saveAuthProfiles(AuthProfiles{Profiles: map[string]AuthProfile{
 		"chatgpt": {
 			Provider:    "openai-chatgpt",
@@ -530,7 +545,7 @@ func containsString(values []string, want string) bool {
 }
 
 func TestCallModelUsesOpenAIResponsesForAPIKeyProvider(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAuthConfig(t)
 	if err := saveAuthProfiles(AuthProfiles{Profiles: map[string]AuthProfile{
 		"test": {Provider: "openai", AuthType: "api_key", APIKey: "sk-test"},
 	}}); err != nil {
@@ -595,7 +610,7 @@ func TestCallModelUsesOpenAIResponsesForAPIKeyProvider(t *testing.T) {
 }
 
 func TestCallOpenAIRequestBodyIncludesCompatibleReasoning(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAuthConfig(t)
 	if err := saveAuthProfiles(AuthProfiles{Profiles: map[string]AuthProfile{
 		"test": {Provider: "openai-compat", AuthType: "api_key", APIKey: "sk-test"},
 	}}); err != nil {
@@ -662,7 +677,7 @@ func TestCallOpenAIRequestBodyIncludesCompatibleReasoning(t *testing.T) {
 }
 
 func TestCallOpenAIOmitsReasoningForNonReasoningModel(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAuthConfig(t)
 	if err := saveAuthProfiles(AuthProfiles{Profiles: map[string]AuthProfile{
 		"test": {Provider: "openai-compat", AuthType: "api_key", APIKey: "sk-test"},
 	}}); err != nil {
@@ -776,7 +791,7 @@ func TestCallOllamaOmitsThinkingForNoneOrBlankReasoningLevel(t *testing.T) {
 }
 
 func TestCallOpenAIRejectsOAuthBearerWithoutGeneratedAPIKey(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAuthConfig(t)
 	if err := saveAuthProfiles(AuthProfiles{Profiles: map[string]AuthProfile{
 		"chatgpt": {
 			Provider:    "openai-chatgpt",
@@ -805,7 +820,7 @@ func TestCallOpenAIRejectsOAuthBearerWithoutGeneratedAPIKey(t *testing.T) {
 }
 
 func TestCallModelUsesChatGPTCodexResponsesForOAuth(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	isolateAuthConfig(t)
 	if err := saveAuthProfiles(AuthProfiles{Profiles: map[string]AuthProfile{
 		"chatgpt": {
 			Provider:    "openai-chatgpt",
@@ -1413,10 +1428,10 @@ func TestToolResultsUseSameOutputInStorageAndLiveContext(t *testing.T) {
 
 func TestRenderLogLineWrapsLongAssistantText(t *testing.T) {
 	m := model{width: 48}
-	rendered := m.renderLogLine(logLine{
+	rendered := ansi.Strip(m.renderLogLine(logLine{
 		Kind: "assistant",
 		Text: "Enhanced the Boid draw method in script.js to make each boid colored by its velocity direction.",
-	})
+	}))
 	if !strings.Contains(rendered, "\n") {
 		t.Fatalf("expected wrapped output, got %q", rendered)
 	}
@@ -1439,7 +1454,7 @@ func TestPromptHistoryNavigationAndClear(t *testing.T) {
 	m = m.addPromptHistory("second prompt")
 	m.input.SetValue("draft")
 
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 	if cmd != nil {
 		t.Fatal("history navigation should not return a command")
 	}
@@ -1448,25 +1463,25 @@ func TestPromptHistoryNavigationAndClear(t *testing.T) {
 		t.Fatalf("up value = %q", got.input.Value())
 	}
 
-	updated, _ = got.Update(tea.KeyMsg{Type: tea.KeyUp})
+	updated, _ = got.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 	got = updated.(model)
 	if got.input.Value() != "first prompt" {
 		t.Fatalf("second up value = %q", got.input.Value())
 	}
 
-	updated, _ = got.Update(tea.KeyMsg{Type: tea.KeyDown})
+	updated, _ = got.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	got = updated.(model)
 	if got.input.Value() != "second prompt" {
 		t.Fatalf("down value = %q", got.input.Value())
 	}
 
-	updated, _ = got.Update(tea.KeyMsg{Type: tea.KeyDown})
+	updated, _ = got.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	got = updated.(model)
 	if got.input.Value() != "draft" {
 		t.Fatalf("down to draft value = %q", got.input.Value())
 	}
 
-	updated, _ = got.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	updated, _ = got.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
 	got = updated.(model)
 	if got.input.Value() != "" || got.promptHistoryPos != -1 {
 		t.Fatalf("clear left value=%q pos=%d", got.input.Value(), got.promptHistoryPos)
@@ -1478,7 +1493,7 @@ func TestSubmittedSlashCommandIsAddedToPromptHistory(t *testing.T) {
 	input.SetValue("/help")
 	m := model{input: input, promptHistoryPos: -1}
 
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if cmd != nil {
 		t.Fatal("help command should not return async command")
 	}
@@ -1495,7 +1510,7 @@ func TestEscInterruptsBusyRun(t *testing.T) {
 	m := model{sessionPath: filepath.Join(t.TempDir(), ".codegollm", "session.json")}
 	m, runID, _ := m.beginRun(nil)
 
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	if cmd != nil {
 		t.Fatal("interrupt should not return a command")
 	}
@@ -1552,7 +1567,7 @@ func TestEscInterruptsRunningToolWithToolResponse(t *testing.T) {
 	}
 	m, _, _ = m.beginRun(&req)
 
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	got := updated.(model)
 	if got.busy {
 		t.Fatal("model should no longer be busy")

@@ -48,7 +48,7 @@ Slash commands:
 
 ## Requirements
 
-- Go 1.22+
+- Go 1.27.4 or newer
 - An OpenAI API key in your shell environment, or a ChatGPT login through `/login openai-chatgpt`
 - A tool-capable model, defaulting to `gpt-4.1-mini` for OpenAI API-key auth
 

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 type goalStatus string
@@ -78,10 +78,10 @@ func goalReply(text string) (string, goalStatus, string) {
 	return text, "", ""
 }
 
-func (m model) handleGoalInput(msg tea.KeyMsg) (tea.Model, tea.Cmd, bool) {
+func (m model) handleGoalInput(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
 	prompt := strings.TrimSpace(m.input.Value())
 	awaitingApproval := m.pending != nil || m.steering != nil
-	if awaitingApproval && (strings.HasPrefix(prompt, "/") || (prompt == "" && strings.HasPrefix(string(msg.Runes), "/"))) {
+	if awaitingApproval && (strings.HasPrefix(prompt, "/") || (prompt == "" && strings.HasPrefix(msg.Text, "/"))) {
 		switch msg.String() {
 		case "esc", "ctrl+u":
 			m.input.SetValue("")
