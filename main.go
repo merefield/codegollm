@@ -1422,6 +1422,7 @@ func saveSession(path string, state SessionState) error {
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return err
 	}
+	// Go's Windows implementation uses MoveFileEx with MOVEFILE_REPLACE_EXISTING.
 	return os.Rename(file.Name(), path)
 }
 

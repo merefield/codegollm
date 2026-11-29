@@ -1347,6 +1347,32 @@ func TestSessionRoundTripAndSystemPromptRefresh(t *testing.T) {
 	}
 }
 
+func TestSessionRepeatedSaves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".codegollm", "session.json")
+	state := SessionState{
+		Messages: []ChatMessage{{Role: "user", Content: "Keep working"}},
+		Goal:     &goalState{Objective: "Keep working"},
+	}
+	for _, status := range []goalStatus{goalActive, goalStopped, goalCompleted} {
+		state.Goal.Status = status
+		state.Summary = "Goal " + string(status)
+		state.Messages = append(state.Messages, ChatMessage{Role: "assistant", Content: state.Summary})
+		state.SummaryThrough = len(state.Messages) - 1
+		if err := saveSession(path, state); err != nil {
+			t.Fatalf("save %s session: %v", status, err)
+		}
+		loaded, err := loadSession(path)
+		if err != nil {
+			t.Fatalf("load %s session: %v", status, err)
+		}
+		if loaded.Goal == nil || *loaded.Goal != *state.Goal || loaded.Summary != state.Summary ||
+			loaded.SummaryThrough != state.SummaryThrough || len(loaded.Messages) != len(state.Messages) ||
+			loaded.Messages[len(loaded.Messages)-1].Content != state.Summary {
+			t.Fatalf("%s session did not preserve current state: %#v", status, loaded)
+		}
+	}
+}
+
 func TestToolResultsUseSameOutputInStorageAndLiveContext(t *testing.T) {
 	large := strings.Repeat("a", maxToolResultBytes+2048)
 	truncated := truncateToolResult(large)
