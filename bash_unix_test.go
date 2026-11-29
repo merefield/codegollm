@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,12 +20,16 @@ func TestBashCancellationStopsChildProcesses(t *testing.T) {
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	result := make(chan error, 1)
+	type outcome struct {
+		output string
+		err    error
+	}
+	result := make(chan outcome, 1)
 	go func() {
-		_, err := runBash(ctx, root, toolRequest{Timeout: 10 * time.Second, Args: map[string]string{
-			"command": "(touch ready; while [ ! -f release ]; do sleep 0.05; done; touch escaped) & wait",
+		output, err := runBash(ctx, root, toolRequest{Timeout: 10 * time.Second, Args: map[string]string{
+			"command": "printf codegollm-test-command-started; (touch ready; while [ ! -f release ]; do sleep 0.05; done; touch escaped) & wait",
 		}})
-		result <- err
+		result <- outcome{output: output, err: err}
 	}()
 	for {
 		_, err := os.Stat(filepath.Join(root, "ready"))
@@ -38,9 +43,9 @@ func TestBashCancellationStopsChildProcesses(t *testing.T) {
 	}
 	cancel()
 	select {
-	case err := <-result:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("cancellation returned %v", err)
+	case got := <-result:
+		if !errors.Is(got.err, context.Canceled) || !strings.Contains(got.output, "codegollm-test-command-started") {
+			t.Fatalf("cancellation returned output %q, error %v", got.output, got.err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancelled command did not exit")
