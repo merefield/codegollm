@@ -29,8 +29,9 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
+var appVersion = "0.5.1"
+
 const (
-	appVersion                  = "0.5.1"
 	configFile                  = "config.yaml"
 	sessionFile                 = ".codegollm/session.json"
 	authProfilesFile            = "auth-profiles.json"
@@ -96,6 +97,7 @@ type resolvedAuth struct {
 }
 
 type cliOverrides struct {
+	showVersion  bool
 	reasoning    string
 	reasoningSet bool
 	fast         bool
@@ -368,6 +370,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "args: %v\n", err)
 		os.Exit(2)
 	}
+	if overrides.showVersion {
+		fmt.Println("codegollm " + appVersion)
+		return
+	}
 	cfg, configPath, err := loadConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config: %v\n", err)
@@ -528,6 +534,7 @@ func parseCLIOverrides(args []string) (cliOverrides, error) {
 	var out cliOverrides
 	fs := flag.NewFlagSet("codegollm", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	fs.BoolVar(&out.showVersion, "version", false, "print the CodeGollm version")
 	fs.Func("reasoning", "reasoning level: none, minimal, low, medium, high, xhigh", func(value string) error {
 		value = strings.ToLower(strings.TrimSpace(value))
 		if err := validateReasoningLevel(value); err != nil {

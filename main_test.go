@@ -203,6 +203,11 @@ func TestCLIOverrides(t *testing.T) {
 	if _, err := parseCLIOverrides([]string{"--reasoning", "maximum"}); err == nil {
 		t.Fatal("expected invalid reasoning error")
 	}
+
+	overrides, err = parseCLIOverrides([]string{"--version"})
+	if err != nil || !overrides.showVersion {
+		t.Fatalf("--version was not accepted: %+v, %v", overrides, err)
+	}
 }
 
 func isolateAuthConfig(t *testing.T) {

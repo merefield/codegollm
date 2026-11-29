@@ -4,6 +4,45 @@ Current version: `0.5.1`
 
 `codegollm` is a minimal Go/Bubble Tea coding TUI. It supports OpenAI API-key auth, ChatGPT OAuth via the ChatGPT/Codex Responses backend, and local Ollama models.
 
+## Install
+
+### From source
+
+With Go 1.27.4 or newer installed:
+
+```sh
+go install github.com/merefield/codegollm@latest
+```
+
+Go puts the binary in `GOBIN` or, if that is unset, in `GOPATH/bin`. Add that directory to `PATH` to run `codegollm` from any workspace.
+
+### Prebuilt binaries
+
+Published releases provide standalone binaries for Linux, macOS 13 or newer, and Windows on AMD64 and ARM64. The installers verify the archive’s SHA-256 checksum and the binary’s version. [GitHub Releases](https://github.com/merefield/codegollm/releases)
+
+On Linux or macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/merefield/codegollm/master/install-release.sh | sh
+```
+
+The installer defaults to `$HOME/.local/bin`. Add that directory to `PATH` or set `CODEGOLLM_BIN_DIR` to a writable directory already on `PATH`. To select a release, set `CODEGOLLM_VERSION=vX.Y.Z` on the installer command or pass `--version vX.Y.Z` to the downloaded script.
+
+On Windows, run the following in PowerShell:
+
+```powershell
+$installer = Join-Path ([IO.Path]::GetTempPath()) ("install-codegollm-" + [guid]::NewGuid() + ".ps1")
+Invoke-WebRequest -UseBasicParsing -ErrorAction Stop https://raw.githubusercontent.com/merefield/codegollm/master/install-release.ps1 -OutFile $installer
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
+Remove-Item $installer
+```
+
+The policy setting applies to the installer process. The default destination is `%LOCALAPPDATA%\Programs\codegollm\bin`. Add it to your user `PATH` or use `-BinDir` to choose a directory already on `PATH`. Use `-Version vX.Y.Z` to select a release.
+
+Verify an installation with `codegollm --version`. The [release workflow](.github/workflows/release.yml) publishes the archives and checksums when a version tag matching the binary version is pushed from `master`.
+
+## Tools and controls
+
 It exposes four model tools:
 
 - `read`
@@ -48,8 +87,8 @@ Slash commands:
 
 ## Requirements
 
-- Go 1.27.4 or newer
-- An OpenAI API key in your shell environment, or a ChatGPT login through `/login openai-chatgpt`
+- Go 1.27.4 or newer to build from source
+- For hosted models, an OpenAI API key in your shell environment or a ChatGPT login through `/login openai-chatgpt`
 - A tool-capable model, defaulting to `gpt-4.1-mini` for OpenAI API-key auth
 
 ```bash
@@ -131,17 +170,19 @@ include_reasoning_in_context: true
 
 ## Run
 
+Start CodeGollm in the workspace you want it to use:
+
 ```bash
-go run .
+codegollm
 ```
 
-To rebuild the local binary:
+From a source checkout, use `go run .` or build a local binary:
 
 ```bash
 go build -o codegollm .
 ```
 
-Edit `config.yaml` to change the model, Ollama URL, or system prompt. Shell flags can override runtime behaviour without saving config:
+Copy the [example config](config.yaml) into your workspace and edit it to change the model, Ollama URL, or system prompt. Shell flags can override runtime behaviour without saving config:
 
 ```bash
 codegollm --reasoning high --fast
