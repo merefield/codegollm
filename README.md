@@ -166,6 +166,8 @@ In goal mode, CodeGollm continues after intermediate replies until the model rep
 
 When launched from another directory, `codegollm` uses that directory as the workspace root. It loads `config.yaml` from the current directory if present, otherwise from the directory containing the `codegollm` binary.
 
+The [duplication ratchet](tools/duplication/README.md) documents how to reproduce the CI scan and how successful `master` builds tighten the production Go duplication limits.
+
 ## Disclaimer
 
 Whilst using ChatGPT/Codex auth to consume your Codex quota is technically supported, use at your own risk.

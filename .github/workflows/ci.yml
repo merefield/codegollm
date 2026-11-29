@@ -16,6 +16,148 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  duplication:
+    name: Duplication ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      baseline_changed: ${{ steps.baseline.outputs.changed }}
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+
+      - name: Check out trusted comparison base
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: candidate/tools/duplication/package-lock.json
+
+      - name: Compare production duplication with the trusted base
+        id: comparison
+        shell: bash
+        run: |
+          policy_dir="$GITHUB_WORKSPACE/base/tools/duplication"
+          if [[ -f "$policy_dir/policy.json" ]]; then
+            echo "trusted=true" >> "$GITHUB_OUTPUT"
+          else
+            policy_dir="$GITHUB_WORKSPACE/candidate/tools/duplication"
+          fi
+          npm ci --prefix "$policy_dir" --ignore-scripts --no-audit --no-fund
+          node "$policy_dir/check.mjs" --root "$GITHUB_WORKSPACE/candidate" \
+            --base "$GITHUB_WORKSPACE/base" --output "$RUNNER_TEMP/duplication-report"
+
+      - name: Test candidate duplication tooling
+        shell: bash
+        run: |
+          if [[ "${{ steps.comparison.outputs.trusted }}" == true ]]; then
+            npm ci --prefix candidate/tools/duplication --ignore-scripts --no-audit --no-fund
+          fi
+          npm --prefix candidate/tools/duplication test
+
+      - name: Verify proposed checker and policy against master
+        if: steps.comparison.outputs.trusted == 'true'
+        run: |
+          node "$GITHUB_WORKSPACE/base/tools/duplication/verify.mjs" \
+            --root "$GITHUB_WORKSPACE/candidate" --base "$GITHUB_WORKSPACE/base" \
+            --output "$RUNNER_TEMP/duplication-report"
+
+      - name: Measure the next baseline
+        id: baseline
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        shell: bash
+        run: |
+          node candidate/tools/duplication/check.mjs --root "$GITHUB_WORKSPACE/candidate" \
+            --update-baseline --no-summary --output "$RUNNER_TEMP/duplication-report/ratchet"
+          if ! git -C candidate diff --quiet -- tools/duplication/baseline.json; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save baseline candidate
+        if: steps.baseline.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: duplication-baseline-candidate
+          path: candidate/tools/duplication/baseline.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Save duplication reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: duplication-report
+          path: ${{ runner.temp }}/duplication-report
+          retention-days: 30
+          if-no-files-found: warn
+
+  duplication-baseline:
+    name: Update duplication baseline
+    needs: [duplication, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.duplication.outputs.baseline_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: duplication-baseline-master
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: duplication-baseline-candidate
+          path: ${{ runner.temp }}/duplication-baseline
+
+      - name: Commit the baseline for the measured master revision
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current_master() {
+            git fetch --no-tags --depth=1 origin master >&2 &&
+              git rev-parse FETCH_HEAD
+          }
+          master_sha=$(current_master)
+          if [[ "$master_sha" != "$GITHUB_SHA" ]]; then
+            echo "Master advanced since this run. Its CI run will measure the baseline."
+            exit 0
+          fi
+
+          baseline=tools/duplication/baseline.json
+          cp "$RUNNER_TEMP/duplication-baseline/baseline.json" "$baseline"
+          if git diff --quiet -- "$baseline"; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "$baseline"
+          git commit -m "CHORE: ratchet duplication baseline"
+
+          if ! git -c credential.helper= \
+            -c 'credential.https://github.com.helper=!gh auth git-credential' \
+            push origin HEAD:master; then
+            master_sha=$(current_master)
+            if [[ "$master_sha" != "$GITHUB_SHA" ]]; then
+              echo "Master advanced before the baseline could be pushed."
+              exit 0
+            fi
+            echo "Baseline push failed. The measured baseline is in the CI artifacts."
+            exit 1
+          fi
+
   test:
     name: Go (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
