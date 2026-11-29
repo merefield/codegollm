@@ -1,4 +1,19 @@
 {
   "schemaVersion": 1,
-  "status": "pending-bootstrap"
+  "status": "established",
+  "toolVersion": "5.4.3",
+  "policyHash": "c5ffd4b120074154129f07433392e5116f13b2e61a1199be37ec74e91998f12a",
+  "sourceCommit": "fcde5015ddd951597687d7ed6237f73792f3b9ad",
+  "scans": {
+    "exact-50": {
+      "clones": 11,
+      "duplicatedLines": 134,
+      "duplicatedTokens": 953
+    },
+    "exact-100": {
+      "clones": 5,
+      "duplicatedLines": 82,
+      "duplicatedTokens": 582
+    }
+  }
 }
