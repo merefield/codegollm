@@ -213,3 +213,34 @@ jobs:
 
       - name: Build
         run: go build -trimpath ./...
+
+      - name: Validate release configuration
+        if: runner.os == 'Linux'
+        uses: goreleaser/goreleaser-action@v7.3.0
+        with:
+          version: v2.20.3
+          args: check
+
+      - name: Set up Bats
+        if: runner.os == 'Linux'
+        uses: bats-core/bats-action@4.1.0
+        with:
+          github-token: ${{ github.token }}
+          support-install: false
+          assert-install: false
+          detik-install: false
+          file-install: false
+
+      - name: Test Unix installer
+        if: runner.os == 'Linux'
+        run: bats test/install-release.bats
+
+      - name: Test Windows installer in PowerShell 7
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./test/install-release.ps1
+
+      - name: Test Windows installer in Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./test/install-release.ps1

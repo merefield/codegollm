@@ -1,4 +1,4 @@
-module codegollm
+module github.com/merefield/codegollm
 
 go 1.27.4
 

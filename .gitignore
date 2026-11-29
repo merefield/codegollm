@@ -5,3 +5,4 @@ codegollm
 .codegollm/
 /tools/duplication/node_modules/
 /tools/duplication/reports/
+/dist/
