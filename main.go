@@ -23,10 +23,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
-	"gopkg.in/yaml.v3"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"go.yaml.in/yaml/v4"
 )
 
 const (
@@ -387,7 +387,7 @@ func main() {
 	ti.Placeholder = "Ask codegollm to change code..."
 	ti.Focus()
 	ti.CharLimit = 4096
-	ti.Width = 80
+	ti.SetWidth(80)
 
 	sessionPath := filepath.Join(root, sessionFile)
 	messages := []ChatMessage{{
@@ -1522,7 +1522,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.workingFrame++
 		return m, workingTickCmd(m.runID)
-	case tea.KeyMsg:
+	case tea.PasteMsg:
+		if len(m.modelChoices) > 0 {
+			return m, nil
+		}
+		if m.pending != nil && (!m.goalActive() || !strings.HasPrefix(strings.TrimSpace(m.input.Value()+msg.Content), "/")) {
+			return m, nil
+		}
+	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" && len(m.modelChoices) == 0 {
 			return m.endSession(), tea.Quit
 		}
@@ -1811,7 +1818,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m model) View() string {
+func (m model) View() tea.View {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render("CodeGollm " + appVersion))
 	b.WriteString("\n")
@@ -1894,7 +1901,7 @@ func (m model) View() string {
 	} else {
 		b.WriteString("enter sends | up/down history | ctrl+u clears | ctrl+c quits")
 	}
-	return b.String()
+	return tea.NewView(b.String())
 }
 
 func (m model) renderLogLine(line logLine) string {

@@ -48,7 +48,7 @@ Slash commands:
 
 ## Requirements
 
-- Go 1.22+
+- Go 1.27.4 or newer
 - An OpenAI API key in your shell environment, or a ChatGPT login through `/login openai-chatgpt`
 - A tool-capable model, defaulting to `gpt-4.1-mini` for OpenAI API-key auth
 
@@ -165,6 +165,8 @@ Each workspace gets a resumable session file at `.codegollm/session.json`. On st
 In goal mode, CodeGollm continues after intermediate replies until the model reports completion or a blocker, the budget expires, or you stop it. The budget includes time spent waiting for approval, and existing approval rules apply. You can enter `/goal status` and `/goal stop` while work is running or an approval is pending. The goal state is saved with the conversation. Use `/goal resume` to continue a stopped or blocked goal after reopening the workspace. An expired goal needs a new budget.
 
 When launched from another directory, `codegollm` uses that directory as the workspace root. It loads `config.yaml` from the current directory if present, otherwise from the directory containing the `codegollm` binary.
+
+The [duplication ratchet](tools/duplication/README.md) documents how to reproduce the CI scan and how successful `master` builds tighten the production Go duplication limits.
 
 ## Disclaimer
 

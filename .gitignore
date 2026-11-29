@@ -3,3 +3,5 @@
 codegollm
 .env
 .codegollm/
+/tools/duplication/node_modules/
+/tools/duplication/reports/
