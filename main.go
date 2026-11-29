@@ -48,23 +48,25 @@ const (
 )
 
 type Config struct {
-	Model                     string   `yaml:"model"`
-	Provider                  string   `yaml:"provider"`
-	AuthProfile               string   `yaml:"auth_profile"`
-	PreferredModels           []string `yaml:"preferred_models"`
-	ReasoningLevel            string   `yaml:"reasoning_level"`
-	IncludeReasoningInContext bool     `yaml:"include_reasoning_in_context"`
-	Fast                      bool     `yaml:"fast"`
-	OllamaURL                 string   `yaml:"ollama_url"`
-	OpenAIBaseURL             string   `yaml:"openai_base_url"`
-	OpenAIAPIKeyEnv           string   `yaml:"openai_api_key_env"`
-	ChatGPTIssuer             string   `yaml:"chatgpt_issuer"`
-	ChatGPTCodexBaseURL       string   `yaml:"chatgpt_codex_base_url"`
-	ChatGPTOAuthClientID      string   `yaml:"chatgpt_oauth_client_id"`
-	ChatGPTWorkspaceID        string   `yaml:"chatgpt_workspace_id"`
-	ContextBudgetTokens       int      `yaml:"context_budget_tokens,omitempty"`
-	ApprovedTools             []string `yaml:"approved_tools"`
-	SystemPrompt              string   `yaml:"system_prompt"`
+	Model                     string        `yaml:"model"`
+	Provider                  string        `yaml:"provider"`
+	AuthProfile               string        `yaml:"auth_profile"`
+	PreferredModels           []string      `yaml:"preferred_models"`
+	ReasoningLevel            string        `yaml:"reasoning_level"`
+	IncludeReasoningInContext bool          `yaml:"include_reasoning_in_context"`
+	Fast                      bool          `yaml:"fast"`
+	OllamaURL                 string        `yaml:"ollama_url"`
+	OpenAIBaseURL             string        `yaml:"openai_base_url"`
+	OpenAIAPIKeyEnv           string        `yaml:"openai_api_key_env"`
+	ChatGPTIssuer             string        `yaml:"chatgpt_issuer"`
+	ChatGPTCodexBaseURL       string        `yaml:"chatgpt_codex_base_url"`
+	ChatGPTOAuthClientID      string        `yaml:"chatgpt_oauth_client_id"`
+	ChatGPTWorkspaceID        string        `yaml:"chatgpt_workspace_id"`
+	ContextBudgetTokens       int           `yaml:"context_budget_tokens,omitempty"`
+	BashTimeout               time.Duration `yaml:"bash_timeout,omitempty"`
+	BashMaxTimeout            time.Duration `yaml:"bash_max_timeout,omitempty"`
+	ApprovedTools             []string      `yaml:"approved_tools"`
+	SystemPrompt              string        `yaml:"system_prompt"`
 }
 
 type AuthProfiles struct {
@@ -214,7 +216,7 @@ type responsesTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Parameters  map[string]any `json:"parameters,omitempty"`
-	Strict      bool           `json:"strict,omitempty"`
+	Strict      bool           `json:"strict"`
 }
 
 type responsesResponse struct {
@@ -254,11 +256,13 @@ type OpenAIModelsResponse struct {
 }
 
 type toolRequest struct {
-	Call    ToolCall
-	Name    string
-	Args    map[string]string
-	Preview string
-	Diff    string
+	Call            ToolCall
+	Name            string
+	Args            map[string]string
+	Preview         string
+	Diff            string
+	Timeout         time.Duration
+	ExtendedTimeout bool
 }
 
 type logLine struct {
@@ -456,6 +460,8 @@ func loadConfig() (Config, string, error) {
 		ChatGPTCodexBaseURL:       defaultChatGPTCodexBaseURL,
 		ChatGPTOAuthClientID:      defaultChatGPTOAuthClient,
 		ContextBudgetTokens:       defaultContextBudget,
+		BashTimeout:               defaultBashTimeout,
+		BashMaxTimeout:            defaultBashMaxTimeout,
 		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools.",
 	}
 	path := findConfigPath()
@@ -511,6 +517,9 @@ func loadConfig() (Config, string, error) {
 	}
 	if cfg.ContextBudgetTokens <= 0 {
 		return cfg, path, errors.New("context_budget_tokens must be positive")
+	}
+	if cfg.BashTimeout <= 0 || cfg.BashMaxTimeout < cfg.BashTimeout {
+		return cfg, path, errors.New("bash_timeout must be positive and no greater than bash_max_timeout")
 	}
 	return cfg, path, nil
 }
@@ -2356,6 +2365,9 @@ func (m model) prepareTool(call ToolCall) (toolRequest, error) {
 		}
 		req.Args["command"] = command
 		req.Preview = "$ " + req.Args["command"]
+		if err := m.cfg.configureBashTimeout(&req); err != nil {
+			return req, err
+		}
 	default:
 		return req, errors.New("unknown tool: " + req.Name)
 	}
@@ -2385,6 +2397,10 @@ func parseToolArgs(raw json.RawMessage) (map[string]string, error) {
 }
 
 func flattenArgs(prefix string, value any, out map[string]string) {
+	if prefix == "timeout" && value != nil {
+		out[prefix] = fmt.Sprint(value)
+		return
+	}
 	switch v := value.(type) {
 	case map[string]any:
 		for key, nested := range v {
@@ -2442,6 +2458,9 @@ func approvalKey(req toolRequest) string {
 	case "edit":
 		return "edit:" + req.Args["path"] + ":" + req.Args["old"] + "=>" + req.Args["new"]
 	case "bash":
+		if req.ExtendedTimeout {
+			return "bash-timeout:" + req.Timeout.String() + ":" + strings.TrimSpace(req.Args["command"])
+		}
 		return "bash:" + strings.TrimSpace(req.Args["command"])
 	default:
 		return req.Name + ":" + fmt.Sprint(req.Args)
@@ -3051,12 +3070,15 @@ func responsesTools(tools []ToolSchema) []responsesTool {
 	}
 	out := make([]responsesTool, 0, len(tools))
 	for _, tool := range tools {
+		params := tool.Function.Parameters
+		properties, _ := params["properties"].(map[string]any)
+		required, _ := params["required"].([]string)
 		out = append(out, responsesTool{
 			Type:        "function",
 			Name:        tool.Function.Name,
 			Description: tool.Function.Description,
-			Parameters:  tool.Function.Parameters,
-			Strict:      true,
+			Parameters:  params,
+			Strict:      len(required) == len(properties),
 		})
 	}
 	return out
@@ -3832,7 +3854,11 @@ func runToolCmd(ctx context.Context, root string, req toolRequest, runID int, do
 		defer close(done)
 		result, err := runTool(ctx, root, req)
 		if err != nil {
-			result = "error: " + err.Error()
+			if result != "" {
+				result = "error: " + err.Error() + "\n" + result
+			} else {
+				result = "error: " + err.Error()
+			}
 		}
 		result = truncateToolResult(result)
 		return toolResultMsg{runID: runID, req: req, result: result}
@@ -3886,18 +3912,7 @@ func runTool(ctx context.Context, root string, req toolRequest) (string, error) 
 		}
 		return "edited " + req.Args["path"], nil
 	case "bash":
-		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "bash", "-lc", req.Args["command"])
-		cmd.Dir = root
-		out, err := cmd.CombinedOutput()
-		if ctx.Err() == context.DeadlineExceeded {
-			return string(out), errors.New("command timed out")
-		}
-		if err != nil {
-			return string(out), fmt.Errorf("%w\n%s", err, string(out))
-		}
-		return string(out), nil
+		return runBash(ctx, root, req)
 	default:
 		return "", errors.New("unknown tool: " + req.Name)
 	}
@@ -3941,7 +3956,10 @@ func toolSchemas() []ToolSchema {
 		{Type: "function", Function: ToolFunctionSpec{
 			Name:        "bash",
 			Description: "Run a shell command from the workspace root.",
-			Parameters:  object(map[string]any{"command": stringProp("Command to run with bash -lc.")}, []string{"command"}),
+			Parameters: object(map[string]any{
+				"command": stringProp("Command to run with bash -lc."),
+				"timeout": stringProp("Optional execution timeout as a duration, e.g. 30s or 5m. Subject to the configured maximum and any active goal deadline."),
+			}, []string{"command"}),
 		}},
 	}
 }

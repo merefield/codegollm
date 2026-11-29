@@ -84,6 +84,8 @@ fast: false
 openai_base_url: https://api.openai.com/v1
 openai_api_key_env: OPENAI_API_KEY
 context_budget_tokens: 32000
+bash_timeout: 2m
+bash_max_timeout: 30m
 ```
 
 Providers:
@@ -154,7 +156,9 @@ Set `model: auto` to choose the first available entry from `preferred_models` at
 
 If a summary fails, CodeGollm reports the failure and keeps the unprocessed history. After a provider reports a context-window error, CodeGollm retries the request only if it can first compact the history successfully. Existing session summaries load automatically. The former `recent_history_messages` setting is ignored.
 
-`approved_tools` stores exact approved operations. Bash approvals are exact command strings. Write and edit approvals include the exact target path and proposed content/change.
+`approved_tools` stores exact approved operations. Write and edit approvals include the exact target path and proposed content/change. Bash approvals match the exact command string. A timeout above either the configured default or the old two-minute limit requires a separate approval for that command and duration.
+
+`bash_timeout` defaults to `2m` and `bash_max_timeout` defaults to `30m`. Bash calls may request a timeout using a duration string such as `{"command":"go test ./...","timeout":"5m"}`. The requested duration must be positive and at most the configured maximum. The approval prompt shows the timeout. The goal deadline can end a command sooner, and `Esc` cancels an active command. On Unix, timeouts and cancellation terminate the command's process group.
 
 Each workspace gets a resumable session file at `.codegollm/session.json`. On startup, `codegollm` loads that file if present and resumes the previous conversation summary and message history.
 
