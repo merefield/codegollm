@@ -495,42 +495,6 @@ func TestListOpenAIModelsUsesAuthAndFilters(t *testing.T) {
 	}
 }
 
-func TestListProviderModelsUsesLocalCodexModelsForChatGPTOAuth(t *testing.T) {
-	isolateAuthConfig(t)
-	if err := saveAuthProfiles(AuthProfiles{Profiles: map[string]AuthProfile{
-		"chatgpt": {
-			Provider:    "openai-chatgpt",
-			AuthType:    "oauth",
-			AccessToken: "oauth-access-token",
-			ExpiresAt:   time.Now().Add(time.Hour),
-		},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	oldClient := http.DefaultClient
-	t.Cleanup(func() { http.DefaultClient = oldClient })
-	http.DefaultClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		t.Fatalf("openai-chatgpt model list should not make HTTP request to %s", r.URL.String())
-		return nil, nil
-	})}
-
-	models, recommended, total, err := listProviderModels(context.Background(), Config{
-		Provider:        "openai-chatgpt",
-		AuthProfile:     "chatgpt",
-		Model:           "gpt-5.4-mini",
-		PreferredModels: defaultPreferredModels(),
-	}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if recommended != "gpt-5.5" || total != len(codexModels()) {
-		t.Fatalf("recommended=%q total=%d models=%#v", recommended, total, models)
-	}
-	if !containsString(models, "gpt-5.4-mini") || !containsString(models, "gpt-5.3-codex") {
-		t.Fatalf("models missing codex model: %#v", models)
-	}
-}
-
 func TestOpenAIErrorMessageAcceptsStringAndObject(t *testing.T) {
 	if got := openAIErrorMessage([]byte(`{"error":"bad key"}`)); got != "bad key" {
 		t.Fatalf("string error = %q", got)
@@ -840,6 +804,9 @@ func TestCallModelUsesChatGPTCodexResponsesForOAuth(t *testing.T) {
 	oldClient := http.DefaultClient
 	t.Cleanup(func() { http.DefaultClient = oldClient })
 	http.DefaultClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/backend-api/codex/models" {
+			return catalogTestResponse(http.StatusServiceUnavailable, `{}`), nil
+		}
 		if r.URL.String() != "https://chatgpt.test/backend-api/codex/responses" {
 			t.Fatalf("url = %s", r.URL.String())
 		}
@@ -858,6 +825,10 @@ func TestCallModelUsesChatGPTCodexResponsesForOAuth(t *testing.T) {
 		}
 		if raw["tool_choice"] != "auto" || raw["stream"] != true {
 			t.Fatalf("unexpected responses request: %#v", raw)
+		}
+		reasoning, ok := raw["reasoning"].(map[string]any)
+		if !ok || reasoning["effort"] != "medium" {
+			t.Fatalf("reasoning = %#v", raw["reasoning"])
 		}
 		tools, ok := raw["tools"].([]any)
 		if !ok || len(tools) != 1 {

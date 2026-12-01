@@ -2945,8 +2945,13 @@ func callChatGPTCodexResponses(ctx context.Context, cfg Config, messages []ChatM
 		return callOpenAI(ctx, cfg, messages, tools)
 	}
 	modelName := strings.TrimSpace(cfg.Model)
+	// An explicit model can still respond if its catalog is unavailable.
+	models, catalogErr := listChatGPTModels(ctx, cfg, auth)
 	if modelName == "" || strings.EqualFold(modelName, "auto") {
-		modelName = "gpt-5"
+		if catalogErr != nil {
+			return ChatMessage{}, fmt.Errorf("automatic model selection failed: %w. Set an explicit model in config.yaml to continue", catalogErr)
+		}
+		modelName = recommendedChatGPTModel(cfg, chatGPTModelNames(models))
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
@@ -2960,7 +2965,7 @@ func callChatGPTCodexResponses(ctx context.Context, cfg Config, messages []ChatM
 		Store:             false,
 		Stream:            true,
 	}
-	if effort := reasoningEffortForRequest(cfg, modelName); effort != "" {
+	if effort := chatGPTReasoningEffort(cfg, modelName, models); effort != "" {
 		request.Reasoning = &responsesReasoning{Effort: effort}
 	}
 	body, err := json.Marshal(request)
@@ -3309,11 +3314,16 @@ func textFromContentParts(parts []responsesContentPart) []string {
 	return out
 }
 
-func reasoningEffortForRequest(cfg Config, modelName string) string {
+func configuredReasoningEffort(cfg Config) string {
 	level := strings.ToLower(strings.TrimSpace(cfg.ReasoningLevel))
 	if level == "" {
-		level = "medium"
+		return "medium"
 	}
+	return level
+}
+
+func reasoningEffortForRequest(cfg Config, modelName string) string {
+	level := configuredReasoningEffort(cfg)
 	if !supportsReasoningEffort(modelName) {
 		return ""
 	}
@@ -3501,6 +3511,9 @@ func chatGPTLoginCmd(ctx context.Context, cfg Config, login oauthLogin, runID in
 }
 
 func listProviderModels(ctx context.Context, cfg Config, all bool) ([]string, string, int, error) {
+	var models []string
+	var recommended string
+	var err error
 	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
 	case "ollama":
 		models, err := listModelsFromCLI(ctx)
@@ -3517,41 +3530,34 @@ func listProviderModels(ctx context.Context, cfg Config, all bool) ([]string, st
 		}
 		return models, firstModel(models), total, nil
 	case providerOpenAIChatGPT:
-		models := codexModels()
-		recommended := recommendedModel(cfg, models)
-		ordered := orderOpenAIModels(cfg, models, recommended)
-		total := len(ordered)
-		if !all {
-			ordered = curateModelChoices(cfg, ordered, recommended, 15)
+		auth, authErr := resolveAuth(ctx, cfg)
+		if authErr != nil {
+			return nil, "", 0, authErr
 		}
-		return ordered, recommended, total, nil
+		if auth.BearerToken != "" {
+			var catalog []chatGPTModel
+			catalog, err = listChatGPTModels(ctx, cfg, auth)
+			models = chatGPTModelNames(catalog)
+			recommended = recommendedChatGPTModel(cfg, models)
+		} else {
+			models, err = listOpenAIModelsWithAuth(ctx, cfg, auth)
+			recommended = recommendedModel(cfg, models)
+		}
 	case "", providerOpenAI, providerOpenAICompat:
-		models, err := listOpenAIModels(ctx, cfg)
-		if err != nil {
-			return nil, "", 0, err
-		}
-		recommended := recommendedModel(cfg, models)
-		ordered := orderOpenAIModels(cfg, models, recommended)
-		total := len(ordered)
-		if !all {
-			ordered = curateModelChoices(cfg, ordered, recommended, 15)
-		}
-		return ordered, recommended, total, nil
+		models, err = listOpenAIModels(ctx, cfg)
+		recommended = recommendedModel(cfg, models)
 	default:
 		return nil, "", 0, errors.New("unknown provider: " + cfg.Provider)
 	}
-}
-
-func codexModels() []string {
-	return []string{
-		"gpt-5.5",
-		"gpt-5.4",
-		"gpt-5.4-mini",
-		"gpt-5.3-codex",
-		"gpt-5.3-codex-spark",
-		"gpt-5.2",
-		"gpt-5",
+	if err != nil {
+		return nil, "", 0, err
 	}
+	ordered := orderOpenAIModels(cfg, models, recommended)
+	total := len(ordered)
+	if !all {
+		ordered = curateModelChoices(cfg, ordered, recommended, 15)
+	}
+	return ordered, recommended, total, nil
 }
 
 func listModelsFromCLI(ctx context.Context) ([]string, error) {
@@ -3619,6 +3625,10 @@ func listOpenAIModels(ctx context.Context, cfg Config) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return listOpenAIModelsWithAuth(ctx, cfg, auth)
+}
+
+func listOpenAIModelsWithAuth(ctx context.Context, cfg Config, auth resolvedAuth) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.OpenAIBaseURL, "/")+"/models", nil)
@@ -3739,7 +3749,7 @@ func curateModelChoices(cfg Config, models []string, recommended string, limit i
 	return curated
 }
 
-func recommendedModel(cfg Config, models []string) string {
+func preferredModel(cfg Config, models []string) string {
 	available := map[string]bool{}
 	for _, model := range models {
 		available[model] = true
@@ -3755,6 +3765,13 @@ func recommendedModel(cfg Config, models []string) string {
 		if available[model] {
 			return model
 		}
+	}
+	return ""
+}
+
+func recommendedModel(cfg Config, models []string) string {
+	if model := preferredModel(cfg, models); model != "" {
+		return model
 	}
 	best := ""
 	bestRank := 1 << 30
