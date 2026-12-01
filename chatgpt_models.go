@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -16,7 +17,15 @@ import (
 // version. The public Codex catalog lists 0.166.0 as the minimum for GPT-6.2.
 const chatGPTCatalogClientVersion = "0.166.0"
 
-func listChatGPTModels(ctx context.Context, cfg Config, auth resolvedAuth) ([]string, error) {
+type chatGPTModel struct {
+	Slug             string `json:"slug"`
+	Visibility       string `json:"visibility"`
+	SupportedEfforts []struct {
+		Effort string `json:"effort"`
+	} `json:"supported_reasoning_levels"`
+}
+
+func listChatGPTModels(ctx context.Context, cfg Config, auth resolvedAuth) ([]chatGPTModel, error) {
 	endpoint, err := url.Parse(cfg.ChatGPTCodexBaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid ChatGPT backend URL: %w", err)
@@ -48,23 +57,21 @@ func listChatGPTModels(ctx context.Context, cfg Config, auth resolvedAuth) ([]st
 		return nil, fmt.Errorf("ChatGPT model catalog returned HTTP %d", resp.StatusCode)
 	}
 	var catalog struct {
-		Models []struct {
-			Slug       string `json:"slug"`
-			Visibility string `json:"visibility"`
-		} `json:"models"`
+		Models []chatGPTModel `json:"models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&catalog); err != nil {
 		return nil, fmt.Errorf("decode ChatGPT model catalog: %w", err)
 	}
 	seen := make(map[string]bool)
-	var models []string
+	var models []chatGPTModel
 	for _, model := range catalog.Models {
 		slug := strings.TrimSpace(model.Slug)
 		if slug == "" || seen[slug] || (model.Visibility != "" && model.Visibility != "list") {
 			continue
 		}
 		seen[slug] = true
-		models = append(models, slug)
+		model.Slug = slug
+		models = append(models, model)
 	}
 	if len(models) == 0 {
 		return nil, errors.New("ChatGPT returned no selectable models")
@@ -72,9 +79,43 @@ func listChatGPTModels(ctx context.Context, cfg Config, auth resolvedAuth) ([]st
 	return models, nil
 }
 
+func chatGPTModelNames(models []chatGPTModel) []string {
+	names := make([]string, len(models))
+	for i, model := range models {
+		names[i] = model.Slug
+	}
+	return names
+}
+
 func recommendedChatGPTModel(cfg Config, models []string) string {
 	if model := preferredModel(cfg, models); model != "" {
 		return model
 	}
-	return firstModel(models)
+	best := firstModel(models)
+	if cfg.Fast {
+		for _, model := range models {
+			if isFastModel(model) && fastModelRank(model) < fastModelRank(best) {
+				best = model
+			}
+		}
+	}
+	return best
+}
+
+func chatGPTReasoningEffort(cfg Config, modelName string, models []chatGPTModel) string {
+	i := slices.IndexFunc(models, func(model chatGPTModel) bool { return model.Slug == modelName })
+	if i == -1 || models[i].SupportedEfforts == nil {
+		return reasoningEffortForRequest(cfg, modelName)
+	}
+	level := configuredReasoningEffort(cfg)
+	fallback := ""
+	for _, supported := range models[i].SupportedEfforts {
+		if supported.Effort == level {
+			return level
+		}
+		if level == "xhigh" && supported.Effort == "high" {
+			fallback = "high"
+		}
+	}
+	return fallback
 }

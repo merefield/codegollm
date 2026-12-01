@@ -2945,12 +2945,13 @@ func callChatGPTCodexResponses(ctx context.Context, cfg Config, messages []ChatM
 		return callOpenAI(ctx, cfg, messages, tools)
 	}
 	modelName := strings.TrimSpace(cfg.Model)
+	// An explicit model can still respond if its catalog is unavailable.
+	models, catalogErr := listChatGPTModels(ctx, cfg, auth)
 	if modelName == "" || strings.EqualFold(modelName, "auto") {
-		models, err := listChatGPTModels(ctx, cfg, auth)
-		if err != nil {
-			return ChatMessage{}, fmt.Errorf("automatic model selection failed: %w. Set an explicit model in config.yaml to continue", err)
+		if catalogErr != nil {
+			return ChatMessage{}, fmt.Errorf("automatic model selection failed: %w. Set an explicit model in config.yaml to continue", catalogErr)
 		}
-		modelName = recommendedChatGPTModel(cfg, models)
+		modelName = recommendedChatGPTModel(cfg, chatGPTModelNames(models))
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
@@ -2964,7 +2965,7 @@ func callChatGPTCodexResponses(ctx context.Context, cfg Config, messages []ChatM
 		Store:             false,
 		Stream:            true,
 	}
-	if effort := reasoningEffortForRequest(cfg, modelName); effort != "" {
+	if effort := chatGPTReasoningEffort(cfg, modelName, models); effort != "" {
 		request.Reasoning = &responsesReasoning{Effort: effort}
 	}
 	body, err := json.Marshal(request)
@@ -3313,11 +3314,16 @@ func textFromContentParts(parts []responsesContentPart) []string {
 	return out
 }
 
-func reasoningEffortForRequest(cfg Config, modelName string) string {
+func configuredReasoningEffort(cfg Config) string {
 	level := strings.ToLower(strings.TrimSpace(cfg.ReasoningLevel))
 	if level == "" {
-		level = "medium"
+		return "medium"
 	}
+	return level
+}
+
+func reasoningEffortForRequest(cfg Config, modelName string) string {
+	level := configuredReasoningEffort(cfg)
 	if !supportsReasoningEffort(modelName) {
 		return ""
 	}
@@ -3529,7 +3535,9 @@ func listProviderModels(ctx context.Context, cfg Config, all bool) ([]string, st
 			return nil, "", 0, authErr
 		}
 		if auth.BearerToken != "" {
-			models, err = listChatGPTModels(ctx, cfg, auth)
+			var catalog []chatGPTModel
+			catalog, err = listChatGPTModels(ctx, cfg, auth)
+			models = chatGPTModelNames(catalog)
 			recommended = recommendedChatGPTModel(cfg, models)
 		} else {
 			models, err = listOpenAIModelsWithAuth(ctx, cfg, auth)

@@ -804,6 +804,9 @@ func TestCallModelUsesChatGPTCodexResponsesForOAuth(t *testing.T) {
 	oldClient := http.DefaultClient
 	t.Cleanup(func() { http.DefaultClient = oldClient })
 	http.DefaultClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/backend-api/codex/models" {
+			return catalogTestResponse(http.StatusServiceUnavailable, `{}`), nil
+		}
 		if r.URL.String() != "https://chatgpt.test/backend-api/codex/responses" {
 			t.Fatalf("url = %s", r.URL.String())
 		}
@@ -822,6 +825,10 @@ func TestCallModelUsesChatGPTCodexResponsesForOAuth(t *testing.T) {
 		}
 		if raw["tool_choice"] != "auto" || raw["stream"] != true {
 			t.Fatalf("unexpected responses request: %#v", raw)
+		}
+		reasoning, ok := raw["reasoning"].(map[string]any)
+		if !ok || reasoning["effort"] != "medium" {
+			t.Fatalf("reasoning = %#v", raw["reasoning"])
 		}
 		tools, ok := raw["tools"].([]any)
 		if !ok || len(tools) != 1 {

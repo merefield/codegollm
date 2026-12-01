@@ -54,6 +54,7 @@ func TestChatGPTPickerDiscoversVisibleModels(t *testing.T) {
 			{"slug":"gpt-6.2-sol","visibility":"list"},
 			{"slug":"gpt-6.2-astra","visibility":"list"},
 			{"slug":"gpt-6.2-astra","visibility":"list"},
+			{"slug":"future-mini","visibility":"list"},
 			{"slug":"hidden-model","visibility":"hide"},
 			{"slug":""}
 		]}`), nil
@@ -64,37 +65,76 @@ func TestChatGPTPickerDiscoversVisibleModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recommended != "gpt-6.2-astra" || total != 2 || !slices.Equal(models, []string{"gpt-6.2-astra", "gpt-6.2-sol"}) {
+	if recommended != "gpt-6.2-astra" || total != 3 || !slices.Equal(models, []string{"gpt-6.2-astra", "gpt-6.2-sol", "future-mini"}) {
 		t.Fatalf("models = %v, recommended = %q, total = %d", models, recommended, total)
+	}
+	cfg.PreferredModels = []string{"missing-model"}
+	cfg.Fast = true
+	models, recommended, _, err = listProviderModels(context.Background(), cfg, false)
+	if err != nil || recommended != "future-mini" || firstModel(models) != recommended {
+		t.Fatalf("fast picker models = %v, recommended = %q, error = %v", models, recommended, err)
 	}
 }
 
-func TestChatGPTAutoUsesCatalogForResponses(t *testing.T) {
-	var requests []string
-	cfg := chatGPTCatalogTestConfig(t, func(r *http.Request) (*http.Response, error) {
-		requests = append(requests, r.Method+" "+r.URL.Path)
-		if r.Method == http.MethodGet {
-			return catalogTestResponse(http.StatusOK, `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-6.2-astra","visibility":"list"}]}`), nil
-		}
-		var input responsesRequest
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			t.Fatal(err)
-		}
-		if input.Model != "gpt-6.2-astra" {
-			t.Fatalf("Responses model = %q, want preferred model from live catalog", input.Model)
-		}
-		return catalogTestResponse(http.StatusOK,
-			`data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}`+"\n\n"+
-				`data: {"type":"response.completed","response":{}}`+"\n\n"), nil
-	})
-	cfg.PreferredModels = []string{"retired-model", "gpt-6.2-astra"}
-	msg, err := callModel(context.Background(), cfg, nil, nil)
-	if err != nil || msg.Content != "ok" {
-		t.Fatalf("response = %#v, error = %v", msg, err)
-	}
-	want := []string{"GET /backend-api/codex/models", "POST /backend-api/codex/responses"}
-	if !slices.Equal(requests, want) {
-		t.Fatalf("requests = %v, want %v", requests, want)
+func TestChatGPTResponsesUsesCatalog(t *testing.T) {
+	const catalog = `{"models":[
+		{"slug":"gpt-6.2-sol","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]},
+		{"slug":"gpt-6.2-astra","visibility":"list","supported_reasoning_levels":[{"effort":"high"},{"effort":"xhigh"}]},
+		{"slug":"gpt-5.4-mini","visibility":"list","supported_reasoning_levels":[]},
+		{"slug":"future-nano","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}
+	]}`
+	for _, tt := range []struct {
+		name, model, preferred, level, wantModel, wantEffort string
+		fast                                                 bool
+	}{
+		{name: "preferred", model: "auto", preferred: "gpt-6.2-astra", level: "xhigh", wantModel: "gpt-6.2-astra", wantEffort: "xhigh"},
+		{name: "catalog order", model: "auto", level: "high", wantModel: "gpt-6.2-sol", wantEffort: "high"},
+		{name: "fast fallback", model: "auto", fast: true, level: "low", wantModel: "future-nano", wantEffort: "low"},
+		{name: "explicit model", model: "gpt-6.2-sol", level: "xhigh", wantModel: "gpt-6.2-sol", wantEffort: "high"},
+		{name: "unsupported effort", model: "gpt-6.2-sol", level: "none", wantModel: "gpt-6.2-sol"},
+		{name: "empty capabilities", model: "gpt-5.4-mini", level: "high", wantModel: "gpt-5.4-mini"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests []string
+			cfg := chatGPTCatalogTestConfig(t, func(r *http.Request) (*http.Response, error) {
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				if r.Method == http.MethodGet {
+					return catalogTestResponse(http.StatusOK, catalog), nil
+				}
+				var input responsesRequest
+				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+					t.Fatal(err)
+				}
+				if input.Model != tt.wantModel {
+					t.Fatalf("Responses model = %q, want %q", input.Model, tt.wantModel)
+				}
+				if tt.wantEffort == "" {
+					if input.Reasoning != nil {
+						t.Fatalf("unexpected Responses reasoning: %+v", input.Reasoning)
+					}
+				} else if input.Reasoning == nil || input.Reasoning.Effort != tt.wantEffort {
+					t.Fatalf("Responses reasoning = %+v, want %q", input.Reasoning, tt.wantEffort)
+				}
+				return catalogTestResponse(http.StatusOK,
+					`data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}`+"\n\n"+
+						`data: {"type":"response.completed","response":{}}`+"\n\n"), nil
+			})
+			cfg.Model = tt.model
+			cfg.PreferredModels = []string{"retired-model"}
+			if tt.preferred != "" {
+				cfg.PreferredModels = append(cfg.PreferredModels, tt.preferred)
+			}
+			cfg.Fast = tt.fast
+			cfg.ReasoningLevel = tt.level
+			msg, err := callModel(context.Background(), cfg, nil, nil)
+			if err != nil || msg.Content != "ok" {
+				t.Fatalf("response = %#v, error = %v", msg, err)
+			}
+			want := []string{"GET /backend-api/codex/models", "POST /backend-api/codex/responses"}
+			if !slices.Equal(requests, want) {
+				t.Fatalf("requests = %v, want %v", requests, want)
+			}
+		})
 	}
 }
 
