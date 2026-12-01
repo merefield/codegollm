@@ -74,9 +74,9 @@ Slash commands:
 - `/login openai-api-key [profile] [env]` uses an OpenAI API key from an environment variable.
 - `/login openai-chatgpt [profile] [workspace_id]` logs in with a ChatGPT account and stores a local auth profile.
 - `/logout [profile]` removes an auth profile.
-- `/model` lists a curated, scrollable set of available models for the active provider. OpenAI API-key providers call `/v1/models` and filter out non-chat models. ChatGPT auth uses a built-in Codex-compatible model list.
+- `/model` lists a curated, scrollable set of available models for the active provider. OpenAI API-key providers call `/v1/models` and filter out non-chat models. With ChatGPT OAuth, CodeGollm fetches the live catalog directly from the ChatGPT Codex backend.
 - `/model all` opens the full scrollable model list.
-- `/model auto` saves `model: auto`, so each OpenAI/ChatGPT request uses the first available entry from `preferred_models`.
+- `/model auto` saves `model: auto`, so OpenAI and ChatGPT requests choose from the current provider catalog using `preferred_models`.
 - `/reasoning [none|minimal|low|medium|high|xhigh]` shows or saves the OpenAI reasoning level.
 - `/fast [on|off|toggle]` toggles fast model preference for automatic model selection.
 - `/goal 30m <objective>` starts an autonomous goal with a time budget.
@@ -189,7 +189,7 @@ codegollm --reasoning high --fast
 codegollm --reasoning low --no-fast
 ```
 
-Set `model: auto` to choose the first available entry from `preferred_models` at request time. With an explicit model name, CodeGollm uses that model until you change it. The `/model` picker also uses `preferred_models` to mark and order the recommended OpenAI/ChatGPT choice.
+Set `model: auto` to choose from the current catalog at request time, prioritizing available entries from `preferred_models`. For ChatGPT OAuth, the backend’s first selectable model is the default when no configured preference matches. If discovery is unavailable, set an explicit `model` in `config.yaml` to continue with that model. The `/model` picker also uses `preferred_models` to mark and order the recommended OpenAI/ChatGPT choice.
 
 `reasoning_level` is sent as Responses `reasoning.effort` for `openai` and `openai-chatgpt`, and as Chat Completions `reasoning_effort` for `openai-compat`. It is omitted for non-reasoning models such as GPT-4.1. For Ollama, any non-empty value other than `none` sends `think: true`. `none` is omitted for older reasoning models that do not support it, and unsupported `xhigh` requests are downgraded to `high`. Set `include_reasoning_in_context: true` to show returned Ollama thinking or OpenAI-style reasoning summaries as an assistant message before the assistant response and keep that message in future context. `fast: true` biases automatic model selection toward `mini` or `nano` models rather than sending provider-specific latency controls that may not be available on every account.
 
