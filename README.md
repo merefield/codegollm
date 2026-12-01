@@ -209,6 +209,22 @@ When launched from another directory, `codegollm` uses that directory as the wor
 
 The [duplication ratchet](tools/duplication/README.md) documents how to reproduce the CI scan and how successful `master` builds tighten the production Go duplication limits.
 
+## Size comparison
+
+| Agent | Release | Source lines | Download | Unpacked |
+| --- | --- | ---: | ---: | ---: |
+| [CodeGollm](https://github.com/merefield/codegollm) | [v0.5.2](https://github.com/merefield/codegollm/releases/tag/v0.5.2) | 4,458 | 4.0 MiB | 9.8 MiB |
+| [Aider](https://github.com/Aider-AI/aider) | [v0.86.0 wheel](https://pypi.org/project/aider-chat/0.86.0/#files) | 14,148 | 0.36 MiB | 1.16 MiB |
+| [Pi Coding Agent](https://github.com/earendil-works/pi) | [v1.7.0](https://github.com/earendil-works/pi/releases/tag/v1.7.0) | 117,186 | 56.3 MiB | 125.0 MiB |
+| [OpenCode](https://github.com/anomalyco/opencode) | [v1.19.6](https://github.com/anomalyco/opencode/releases/tag/v1.19.6) | 177,829 | 76.2 MiB | 205.8 MiB |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | [v0.71.1 bundle](https://github.com/google-gemini/gemini-cli/releases/tag/v0.71.1) | 216,301 | 24.2 MiB | 116.2 MiB |
+| [Goose](https://github.com/aaif-goose/goose) | [v1.61.1](https://github.com/aaif-goose/goose/releases/tag/v1.61.1) | 236,022 | 60.7 MiB | 204.2 MiB |
+| [Codex CLI](https://github.com/openai/codex) | [v0.172.0](https://github.com/openai/codex/releases/tag/rust-v0.172.0) | 1,063,103 | 119.6 MiB | 306.4 MiB |
+
+**Source counts.** `cloc` counts nonblank, noncomment lines at each release tag. Pi, OpenCode, and Gemini CLI include their CLI and local runtime packages. Aider covers its Python package, Goose its Rust crates, and Codex the `codex-rs` workspace. Separate test files, vendored code, and generated files identified by name or directory are excluded. Inline Rust tests are included. CodeGollm has 6,591 Go lines including tests, and Pi has 65,142 lines in its coding-agent package alone.
+
+**Release packages.** Sizes are for Linux x86-64 artifacts where available. Aider’s wheel requires Python and separately installed dependencies, and the Gemini CLI bundle uses Node.js. The Codex row measures the single CLI binary. Its standard installer downloads the package with helper binaries, which is 191.1 MiB compressed and 503.2 MiB unpacked. [Codex installer source](https://github.com/openai/codex/blob/rust-v0.172.0/scripts/install/install.sh)
+
 ## Disclaimer
 
 Whilst using ChatGPT/Codex auth to consume your Codex quota is technically supported, use at your own risk.
