@@ -29,7 +29,7 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-var appVersion = "0.5.1"
+var appVersion = "0.5.2"
 
 const (
 	configFile                  = "config.yaml"
