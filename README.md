@@ -52,6 +52,8 @@ It exposes four model tools:
 
 File tools require paths relative to the workspace and reject `..` paths that would leave it. They follow symbolic links using your normal filesystem permissions. Reads run automatically. Approval prompts show the diff for writes and edits, and the command and timeout for Bash. Bash starts in the workspace and runs with your user permissions.
 
+The `read` tool also handles basic `rg`-style inspection. `{"path":"src","pattern":"TODO"}` finds lines containing literal, case-sensitive text and returns `path:line:text` matches. `{"path":".","list_files":true}` lists workspace files recursively. Both operations run without prompting, stay inside the workspace, skip hidden entries and symlinks encountered during traversal, and return up to 100 results. Text search skips binary files and files larger than 1 MiB. Workspace searches may include visible files listed in `.gitignore`.
+
 Prompt controls:
 
 - `Enter`: send the current prompt.

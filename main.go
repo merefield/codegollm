@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -468,7 +469,7 @@ func loadConfig() (Config, string, error) {
 		ContextBudgetTokens:       defaultContextBudget,
 		BashTimeout:               defaultBashTimeout,
 		BashMaxTimeout:            defaultBashMaxTimeout,
-		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools.",
+		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools. Use read with a pattern for workspace text searches, or with list_files for file discovery.",
 	}
 	path := findConfigPath()
 	data, err := os.ReadFile(path)
@@ -2344,7 +2345,10 @@ func (m model) prepareTool(call ToolCall) (toolRequest, error) {
 			return req, err
 		}
 		req.Args["path"] = path
-		req.Preview = "read " + path
+		if err := validateSearchArgs(req.Args); err != nil {
+			return req, err
+		}
+		req.Preview = formatTool(req)
 	case "write":
 		path, err := cleanPath(m.root, argValue(req.Args, "path", "file_path", "filepath", "file", "filename"))
 		if err != nil {
@@ -2455,7 +2459,15 @@ func argValue(args map[string]string, names ...string) string {
 
 func formatTool(req toolRequest) string {
 	switch req.Name {
-	case "read", "write", "edit":
+	case "read":
+		if pattern, ok := req.Args["pattern"]; ok {
+			return fmt.Sprintf("search %s for %q", req.Args["path"], pattern)
+		}
+		if req.Args["list_files"] == "true" {
+			return "list files in " + req.Args["path"]
+		}
+		return "read " + req.Args["path"]
+	case "write", "edit":
 		return req.Name + " " + req.Args["path"]
 	case "bash":
 		return "bash " + req.Args["command"]
@@ -2527,17 +2539,16 @@ func truncateWithMiddle(s string, maxBytes int, label string) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	headBytes := maxBytes / 2
-	tailBytes := maxBytes - headBytes
-	if headBytes > len(s) {
-		headBytes = len(s)
+	headEnd := maxBytes / 2
+	tailStart := len(s) - (maxBytes - headEnd)
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
 	}
-	if tailBytes > len(s)-headBytes {
-		tailBytes = len(s) - headBytes
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
 	}
-	head := s[:headBytes]
-	tail := s[len(s)-tailBytes:]
-	return fmt.Sprintf("%s\n... %s truncated from %d bytes to %d bytes; showing start and end only ...\n%s", head, label, len(s), maxBytes, tail)
+	head, tail := s[:headEnd], s[tailStart:]
+	return fmt.Sprintf("%s\n... %s truncated from %d bytes to %d bytes; showing start and end only ...\n%s", head, label, len(s), len(head)+len(tail), tail)
 }
 
 func (m model) writePreviewDiff(path, content string) string {
@@ -3903,6 +3914,9 @@ func runTool(ctx context.Context, root string, req toolRequest) (string, error) 
 	}
 	switch req.Name {
 	case "read":
+		if _, search := req.Args["pattern"]; search || req.Args["list_files"] == "true" {
+			return searchWorkspace(ctx, root, req.Args["path"], req.Args["pattern"])
+		}
 		data, err := os.ReadFile(filepath.Join(root, req.Args["path"]))
 		if err != nil {
 			return "", err
@@ -3965,8 +3979,12 @@ func toolSchemas() []ToolSchema {
 	return []ToolSchema{
 		{Type: "function", Function: ToolFunctionSpec{
 			Name:        "read",
-			Description: "Read a UTF-8 text file under the workspace root.",
-			Parameters:  object(map[string]any{"path": stringProp("Relative file path to read.")}, []string{"path"}),
+			Description: `Read a UTF-8 file or inspect the workspace. Prefer this tool to bash for basic rg searches and rg --files. For example, {"path":"src","pattern":"TODO"} recursively finds lines containing the literal text. Use {"path":".","list_files":true} to find files.`,
+			Parameters: object(map[string]any{
+				"path":       stringProp("Workspace-relative file or directory. Use . for the workspace root."),
+				"pattern":    stringProp("Optional case-sensitive literal text to find. Omit to read a file or list files."),
+				"list_files": map[string]any{"type": "boolean", "description": "Recursively list files instead of reading or searching their contents."},
+			}, []string{"path"}),
 		}},
 		{Type: "function", Function: ToolFunctionSpec{
 			Name:        "write",
