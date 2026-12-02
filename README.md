@@ -50,7 +50,7 @@ It exposes four model tools:
 - `edit`
 - `bash`
 
-File tools are constrained to the directory where `codegollm` is launched, or below it. Bash commands run with that directory as their working directory and require approval.
+File tools require paths relative to the workspace and reject `..` paths that would leave it. They follow symbolic links using your normal filesystem permissions. Reads run automatically. Approval prompts show the diff for writes and edits, and the command and timeout for Bash. Bash starts in the workspace and runs with your user permissions.
 
 Prompt controls:
 
@@ -58,7 +58,7 @@ Prompt controls:
 - `Up` / `Down`: navigate prompts sent during the current run.
 - `Ctrl+U`: clear the current prompt.
 - `Esc`: interrupt active work and pause a running goal.
-- `Ctrl+C`: quit.
+- `Ctrl+C`: quit. In the model picker, it closes the picker.
 
 While a model call, tool run, model list, or login flow is active, the `working...` indicator animates.
 
@@ -70,12 +70,12 @@ Approval controls:
 
 Slash commands:
 
-- `/auth` shows configured auth profiles and the auth store path.
+- `/auth` shows the active profile, configured profiles, and the auth store path.
 - `/login openai-api-key [profile] [env]` uses an OpenAI API key from an environment variable.
 - `/login openai-chatgpt [profile] [workspace_id]` logs in with a ChatGPT account and stores a local auth profile.
 - `/logout [profile]` removes an auth profile.
-- `/model` lists a curated, scrollable set of available models for the active provider. OpenAI API-key providers call `/v1/models` and filter out non-chat models. With ChatGPT OAuth, CodeGollm fetches the live catalog directly from the ChatGPT Codex backend.
-- `/model all` opens the full scrollable model list.
+- `/model` opens a curated, scrollable model picker. Select a model with `Enter` to save it. OpenAI API-key providers query `/models` under `openai_base_url` and filter for coding models. ChatGPT OAuth uses the live ChatGPT Codex catalog. Ollama tries `ollama list` first and falls back to its `/api/tags` endpoint.
+- `/model all` lists all eligible models from the same discovery source.
 - `/model auto` saves `model: auto`, so OpenAI and ChatGPT requests choose from the current provider catalog using `preferred_models`.
 - `/reasoning [none|minimal|low|medium|high|xhigh]` shows or saves the OpenAI reasoning level.
 - `/fast [on|off|toggle]` toggles fast model preference for automatic model selection.
@@ -88,24 +88,25 @@ Slash commands:
 ## Requirements
 
 - Go 1.27.4 or newer to build from source
+- `bash` on `PATH` to run shell commands, including on Windows
 - For hosted models, an OpenAI API key in your shell environment or a ChatGPT login through `/login openai-chatgpt`
-- A tool-capable model, defaulting to `gpt-4.1-mini` for OpenAI API-key auth
+- A tool-capable model. The built-in default is `gpt-4.1-mini`, and the shipped [example config](config.yaml) selects `gpt-5.4-mini`.
 
 ```bash
 export OPENAI_API_KEY=sk-...
 ```
 
-You can also put it in a `.env` file in the workspace where you launch `codegollm`, or beside the `codegollm` binary:
+You can also put it in a `.env` file in the workspace or alongside the `config.yaml` that CodeGollm loads. Existing environment variables take precedence, followed by the workspace `.env` and then the config directory’s `.env`.
 
 ```bash
 OPENAI_API_KEY=sk-...
 ```
 
-Do not store the API key in `config.yaml`. The config stores the environment variable name:
+Keep the API key in the environment. The default profile reads `OPENAI_API_KEY`. To use a different variable, register a profile with `/login openai-api-key [profile] [env]`. This excerpt follows the shipped example.
 
 ```yaml
 provider: openai
-model: gpt-4.1-mini
+model: gpt-5.4-mini
 auth_profile: openai-api-key:default
 preferred_models:
   - gpt-5.5
@@ -118,7 +119,7 @@ preferred_models:
   - gpt-4.1
   - gpt-4.1-mini
 reasoning_level: medium
-include_reasoning_in_context: false
+include_reasoning_in_context: true
 fast: false
 openai_base_url: https://api.openai.com/v1
 openai_api_key_env: OPENAI_API_KEY
@@ -140,7 +141,7 @@ Providers:
 
 Keep real `.env` files uncommitted.
 
-Alternatively, run `/login openai-chatgpt` inside the TUI to authenticate with a ChatGPT account. CodeGollm opens a browser OAuth flow and stores tokens in `~/.config/codegollm/auth-profiles.json` with file mode `0600`. The workspace `config.yaml` only stores the selected profile id and optional workspace id:
+Run `/login openai-chatgpt` inside the TUI to sign in with a ChatGPT account. CodeGollm opens the browser for OAuth and stores credentials in `codegollm/auth-profiles.json` under your OS user config directory, with file mode `0600` on Unix. Use `/auth` to see the actual path and active profile. The YAML selects the provider, profile, and optional ChatGPT workspace.
 
 ```yaml
 provider: openai-chatgpt
@@ -148,7 +149,7 @@ auth_profile: openai-chatgpt:default
 chatgpt_workspace_id: org-...
 ```
 
-ChatGPT login uses the ChatGPT/Codex Responses backend with the OAuth access token. If the optional generated API-key exchange fails, CodeGollm keeps the ChatGPT profile and uses Responses directly. The login success message reports this as `using ChatGPT Responses backend`.
+After login, use `/model` to pick an available model or `/model auto` to enable automatic selection. CodeGollm uses the ChatGPT Codex Responses backend with the OAuth access token when the login reports `using ChatGPT Responses backend`. If the optional API-key exchange succeeds, the profile uses the Chat Completions endpoint under `openai_base_url` with that key.
 
 For Ollama, change the provider, model, and local Ollama URL:
 
@@ -203,7 +204,7 @@ If a summary fails, CodeGollm reports the failure and keeps the unprocessed hist
 
 Each workspace gets a resumable session file at `.codegollm/session.json`. On startup, `codegollm` loads that file if present and resumes the previous conversation summary and message history.
 
-In goal mode, CodeGollm continues after intermediate replies until the model reports completion or a blocker, the budget expires, or you stop it. The budget includes time spent waiting for approval, and existing approval rules apply. You can enter `/goal status` and `/goal stop` while work is running or an approval is pending. The goal state is saved with the conversation. Use `/goal resume` to continue a stopped or blocked goal after reopening the workspace. An expired goal needs a new budget.
+In goal mode, CodeGollm continues after intermediate replies until the model reports completion or a blocker, the budget expires, or you stop it. Use a positive duration with units such as `45s`, `30m`, or `1h30m`. The budget includes time spent waiting for approval, and existing approval rules apply. You can enter `/goal status` and `/goal stop` while work is running or an approval is pending. The goal state is saved with the conversation. Use `/goal resume` to continue a stopped or blocked goal after reopening the workspace. An expired goal needs a new budget.
 
 When launched from another directory, `codegollm` uses that directory as the workspace root. It loads `config.yaml` from the current directory if present, otherwise from the directory containing the `codegollm` binary.
 
@@ -227,16 +228,10 @@ The [duplication ratchet](tools/duplication/README.md) documents how to reproduc
 
 ## Disclaimer
 
-Whilst using ChatGPT/Codex auth to consume your Codex quota is technically supported, use at your own risk.
-
-The closest explicit policy language is in OpenAI's terms: users must not bypass rate limits/restrictions or protective measures, and business terms separately prohibit extracting data from services except as permitted and circumventing usage limits. See [OpenAI Terms lines 51-58](https://openai.com/policies/terms-of-use/) and [Business Terms section 3.3](https://openai.com/policies/may-2025-business-terms/).
-
-OpenAI's ChatGPT agent policy also says users [may not bypass rate limits, restrictions, or safety measures.](https://openai.com/policies/using-chatgpt-agent-in-line-with-our-policies/)
-
-Using ChatGPT/Codex auth to utilise the Codex backend with CodeGoLLM is in a gray area. Treat `openai-codex` auth as "best-effort compatibility with the Codex backend."
-
-The safer supported route is `provider: openai` with a Platform API key, or `provider: ollama` for local models.
+The `openai-chatgpt` provider offers best-effort compatibility with the ChatGPT Codex backend and is subject to your account’s access and limits. OpenAI’s terms prohibit circumventing limits or safeguards. [OpenAI Terms of Use](https://openai.com/policies/terms-of-use/) · [OpenAI Services Agreement](https://openai.com/policies/services-agreement/)
 
 ## License
 
-CodeGollm is licensed under the GNU General Public License, version 2. See `LICENSE.txt` and `COPYRIGHT.txt`.
+CodeGollm is licensed under the GNU General Public License, version 2. [License](LICENSE.txt) · [Copyright notice](COPYRIGHT.txt)
+
+The release installer scripts are licensed under the MIT License. [Installer license](LICENSE.installers)
