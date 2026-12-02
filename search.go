@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -18,6 +19,7 @@ const (
 	searchMaxTotalBytes = 32 << 20
 	searchMaxResults    = 100
 	searchMaxLineBytes  = 1024
+	searchReadDirBatch  = 64
 )
 
 func validateSearchArgs(args map[string]string) error {
@@ -52,30 +54,20 @@ func searchWorkspace(ctx context.Context, rootPath, start, pattern string) (stri
 	defer root.Close()
 
 	var output strings.Builder
-	entries, results, scannedBytes := 0, 0, 0
-	err = fs.WalkDir(root.FS(), start, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
+	results, scannedBytes := 0, 0
+	err = walkSearchFiles(ctx, root, start, func(path string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if entries >= searchMaxEntries || results >= searchMaxResults || scannedBytes >= searchMaxTotalBytes {
+		if scannedBytes >= searchMaxTotalBytes {
 			return fs.SkipAll
-		}
-		entries++
-		if path != "." && strings.HasPrefix(entry.Name(), ".") {
-			if entry.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
 		}
 		if pattern == "" {
 			fmt.Fprintln(&output, path)
 			results++
+			if results >= searchMaxResults {
+				return fs.SkipAll
+			}
 			return nil
 		}
 		data, err := readSearchFile(root, path, min(searchMaxFileBytes, searchMaxTotalBytes-scannedBytes))
@@ -83,7 +75,10 @@ func searchWorkspace(ctx context.Context, rootPath, start, pattern string) (stri
 			return err
 		}
 		scannedBytes += len(data)
-		if len(data) > searchMaxFileBytes || scannedBytes > searchMaxTotalBytes || strings.ContainsRune(data, 0) || !utf8.ValidString(data) {
+		if scannedBytes > searchMaxTotalBytes {
+			return fs.SkipAll
+		}
+		if len(data) > searchMaxFileBytes || strings.ContainsRune(data, 0) || !utf8.ValidString(data) {
 			return nil
 		}
 		lineNumber := 0
@@ -103,18 +98,87 @@ func searchWorkspace(ctx context.Context, rootPath, start, pattern string) (stri
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && err != fs.SkipAll {
 		return output.String(), err
 	}
 	if err := ctx.Err(); err != nil {
 		return output.String(), err
 	}
-	if results >= searchMaxResults || entries >= searchMaxEntries || scannedBytes >= searchMaxTotalBytes {
+	if err == fs.SkipAll || scannedBytes >= searchMaxTotalBytes {
 		fmt.Fprintln(&output, "Workspace search limit reached. Narrow the path or pattern for more results.")
 	} else if results == 0 {
 		return "No matches.", nil
 	}
 	return output.String(), nil
+}
+
+func walkSearchFiles(ctx context.Context, root *os.Root, start string, visit func(string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := root.Stat(filepath.FromSlash(start))
+	if err != nil {
+		return err
+	}
+	if info.Mode().IsRegular() {
+		return visit(start)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+
+	remaining := searchMaxEntries
+	dirs := []string{start}
+	for len(dirs) > 0 {
+		dir := dirs[0]
+		dirs = dirs[1:]
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		file, err := root.Open(filepath.FromSlash(dir))
+		if err != nil {
+			return err
+		}
+		err = scanSearchDirectory(ctx, file.ReadDir, &remaining, func(entry fs.DirEntry) error {
+			if strings.HasPrefix(entry.Name(), ".") {
+				return nil
+			}
+			name := path.Join(dir, entry.Name())
+			if entry.IsDir() {
+				dirs = append(dirs, name)
+			} else if entry.Type().IsRegular() {
+				return visit(name)
+			}
+			return nil
+		})
+		file.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func scanSearchDirectory(ctx context.Context, readDir func(int) ([]fs.DirEntry, error), remaining *int, visit func(fs.DirEntry) error) error {
+	for *remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := readDir(min(searchReadDirBatch, *remaining))
+		*remaining -= len(entries)
+		for _, entry := range entries {
+			if err := visit(entry); err != nil {
+				return err
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return fs.SkipAll
 }
 
 func readSearchFile(root *os.Root, path string, limit int) (string, error) {

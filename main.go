@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -2538,17 +2539,16 @@ func truncateWithMiddle(s string, maxBytes int, label string) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	headBytes := maxBytes / 2
-	tailBytes := maxBytes - headBytes
-	if headBytes > len(s) {
-		headBytes = len(s)
+	headEnd := maxBytes / 2
+	tailStart := len(s) - (maxBytes - headEnd)
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
 	}
-	if tailBytes > len(s)-headBytes {
-		tailBytes = len(s) - headBytes
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
 	}
-	head := s[:headBytes]
-	tail := s[len(s)-tailBytes:]
-	return fmt.Sprintf("%s\n... %s truncated from %d bytes to %d bytes; showing start and end only ...\n%s", head, label, len(s), maxBytes, tail)
+	head, tail := s[:headEnd], s[tailStart:]
+	return fmt.Sprintf("%s\n... %s truncated from %d bytes to %d bytes; showing start and end only ...\n%s", head, label, len(s), len(head)+len(tail), tail)
 }
 
 func (m model) writePreviewDiff(path, content string) string {

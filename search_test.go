@@ -4,24 +4,28 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestReadSearchAndFileListing(t *testing.T) {
 	m := model{root: t.TempDir()}
-	if err := os.Mkdir(filepath.Join(m.root, "src"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(m.root, "src", "nested"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	for name, content := range map[string]string{
-		"src/a.txt": "first\r\nTODO: build\r\ntodo: lowercase\r\n",
-		"src/b.txt": "feature TODO: test\n",
-		"src/.env":  "TODO: secret\n",
-		"src/c.bin": "\x00TODO: binary\n",
-		"other.txt": "TODO: unrelated\n",
+		"src/a.txt":        "first\r\nTODO: build\r\ntodo: lowercase\r\n",
+		"src/b.txt":        "feature TODO: test\n",
+		"src/.env":         "TODO: secret\n",
+		"src/c.bin":        "\x00TODO: binary\n",
+		"src/nested/c.txt": "TODO: nested\n",
+		"other.txt":        "TODO: unrelated\n",
 	} {
 		if err := os.WriteFile(filepath.Join(m.root, filepath.FromSlash(name)), []byte(content), 0600); err != nil {
 			t.Fatal(err)
@@ -29,13 +33,14 @@ func TestReadSearchAndFileListing(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		name, args, want string
+		unordered        bool
 	}{
-		{"plain read", `{"path":"src/b.txt"}`, "feature TODO: test\n"},
-		{"literal search", `{"path":"src","pattern":"TODO:"}`, "src/a.txt:2:TODO: build\nsrc/b.txt:1:feature TODO: test\n"},
-		{"preserve spaces", `{"path":"src","pattern":" TODO:"}`, "src/b.txt:1:feature TODO: test\n"},
-		{"single file", `{"path":"src/a.txt","pattern":"build"}`, "src/a.txt:2:TODO: build\n"},
-		{"list files", `{"path":"src","list_files":true}`, "src/a.txt\nsrc/b.txt\nsrc/c.bin\n"},
-		{"no matches", `{"path":".","pattern":"TODO.*"}`, "No matches."},
+		{"plain read", `{"path":"src/b.txt"}`, "feature TODO: test\n", false},
+		{"literal search", `{"path":"src","pattern":"TODO:"}`, "src/a.txt:2:TODO: build\nsrc/b.txt:1:feature TODO: test\nsrc/nested/c.txt:1:TODO: nested\n", true},
+		{"preserve spaces", `{"path":"src","pattern":" TODO:"}`, "src/b.txt:1:feature TODO: test\n", false},
+		{"single file", `{"path":"src/a.txt","pattern":"build"}`, "src/a.txt:2:TODO: build\n", false},
+		{"list files", `{"path":"src","list_files":true}`, "src/a.txt\nsrc/b.txt\nsrc/c.bin\nsrc/nested/c.txt\n", true},
+		{"no matches", `{"path":".","pattern":"TODO.*"}`, "No matches.", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			request, err := m.prepareTool(ToolCall{Function: ToolFunction{Name: "read", Arguments: json.RawMessage(tt.args)}})
@@ -43,10 +48,45 @@ func TestReadSearchAndFileListing(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := runTool(context.Background(), m.root, request)
-			if err != nil || got != tt.want {
+			matches := got == tt.want
+			if tt.unordered {
+				matches = slices.Equal(slices.Sorted(strings.SplitSeq(got, "\n")), slices.Sorted(strings.SplitSeq(tt.want, "\n")))
+			}
+			if err != nil || !matches {
 				t.Fatalf("result = %q, err = %v, want %q", got, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestSearchDirectoryReadsOnlyTheRemainingEntryBudget(t *testing.T) {
+	remaining := searchReadDirBatch + 3
+	var requested []int
+	visited := 0
+	err := scanSearchDirectory(context.Background(), func(n int) ([]fs.DirEntry, error) {
+		if n <= 0 || n > min(searchReadDirBatch, remaining) {
+			t.Fatalf("unbounded directory read: requested %d with %d remaining", n, remaining)
+		}
+		requested = append(requested, n)
+		return make([]fs.DirEntry, n), nil
+	}, &remaining, func(fs.DirEntry) error {
+		visited++
+		return nil
+	})
+	if err != fs.SkipAll || remaining != 0 || !slices.Equal(requested, []int{searchReadDirBatch, 3}) || visited != searchReadDirBatch+3 {
+		t.Fatalf("requested=%v visited=%d remaining=%d err=%v", requested, visited, remaining, err)
+	}
+}
+
+func TestWorkspaceSearchTruncatesAtUTF8Boundaries(t *testing.T) {
+	root := t.TempDir()
+	line := "first:" + strings.Repeat("界", searchMaxLineBytes) + "last"
+	if err := os.WriteFile(filepath.Join(root, "matches.txt"), []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := searchWorkspace(context.Background(), root, ".", "first")
+	if err != nil || !utf8.ValidString(got) || !strings.HasPrefix(got, "matches.txt:1:first:") || !strings.HasSuffix(got, "last\n") || !strings.Contains(got, "line truncated") {
+		t.Fatalf("truncated result = %q, %v", got, err)
 	}
 }
 
