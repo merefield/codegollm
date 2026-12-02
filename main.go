@@ -468,7 +468,7 @@ func loadConfig() (Config, string, error) {
 		ContextBudgetTokens:       defaultContextBudget,
 		BashTimeout:               defaultBashTimeout,
 		BashMaxTimeout:            defaultBashMaxTimeout,
-		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools.",
+		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools. Use read with a pattern for workspace text searches, or with list_files for file discovery.",
 	}
 	path := findConfigPath()
 	data, err := os.ReadFile(path)
@@ -2344,7 +2344,10 @@ func (m model) prepareTool(call ToolCall) (toolRequest, error) {
 			return req, err
 		}
 		req.Args["path"] = path
-		req.Preview = "read " + path
+		if err := validateSearchArgs(req.Args); err != nil {
+			return req, err
+		}
+		req.Preview = formatTool(req)
 	case "write":
 		path, err := cleanPath(m.root, argValue(req.Args, "path", "file_path", "filepath", "file", "filename"))
 		if err != nil {
@@ -2455,7 +2458,15 @@ func argValue(args map[string]string, names ...string) string {
 
 func formatTool(req toolRequest) string {
 	switch req.Name {
-	case "read", "write", "edit":
+	case "read":
+		if pattern, ok := req.Args["pattern"]; ok {
+			return fmt.Sprintf("search %s for %q", req.Args["path"], pattern)
+		}
+		if req.Args["list_files"] == "true" {
+			return "list files in " + req.Args["path"]
+		}
+		return "read " + req.Args["path"]
+	case "write", "edit":
 		return req.Name + " " + req.Args["path"]
 	case "bash":
 		return "bash " + req.Args["command"]
@@ -3903,6 +3914,9 @@ func runTool(ctx context.Context, root string, req toolRequest) (string, error) 
 	}
 	switch req.Name {
 	case "read":
+		if _, search := req.Args["pattern"]; search || req.Args["list_files"] == "true" {
+			return searchWorkspace(ctx, root, req.Args["path"], req.Args["pattern"])
+		}
 		data, err := os.ReadFile(filepath.Join(root, req.Args["path"]))
 		if err != nil {
 			return "", err
@@ -3965,8 +3979,12 @@ func toolSchemas() []ToolSchema {
 	return []ToolSchema{
 		{Type: "function", Function: ToolFunctionSpec{
 			Name:        "read",
-			Description: "Read a UTF-8 text file under the workspace root.",
-			Parameters:  object(map[string]any{"path": stringProp("Relative file path to read.")}, []string{"path"}),
+			Description: `Read a UTF-8 file or inspect the workspace. Prefer this tool to bash for basic rg searches and rg --files. For example, {"path":"src","pattern":"TODO"} recursively finds lines containing the literal text. Use {"path":".","list_files":true} to find files.`,
+			Parameters: object(map[string]any{
+				"path":       stringProp("Workspace-relative file or directory. Use . for the workspace root."),
+				"pattern":    stringProp("Optional case-sensitive literal text to find. Omit to read a file or list files."),
+				"list_files": map[string]any{"type": "boolean", "description": "Recursively list files instead of reading or searching their contents."},
+			}, []string{"path"}),
 		}},
 		{Type: "function", Function: ToolFunctionSpec{
 			Name:        "write",

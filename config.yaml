@@ -48,6 +48,8 @@ system_prompt: |
   - Treat lint, format, and tests as part of finishing a coding task unless the project makes them unavailable.
   - Call tools with JSON object arguments.
   - read arguments: {"path":"relative/file"}
+  - For basic rg-style text search, use read with {"path":"src","pattern":"TODO"}. The pattern is literal text.
+  - For recursive file discovery, use read with {"path":".","list_files":true}.
   - write arguments: {"path":"relative/file","content":"complete file content"}
   - edit arguments: {"path":"relative/file","old":"exact text","new":"replacement text"}
   - bash arguments: {"command":"shell command","timeout":"5m"} (timeout is optional).
