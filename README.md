@@ -1,6 +1,6 @@
 # CodeGollm
 
-Current version: `0.5.2`
+Current version: `0.6.0`
 
 `codegollm` is a minimal Go/Bubble Tea coding TUI. It supports OpenAI API-key auth, ChatGPT OAuth via the ChatGPT/Codex Responses backend, and local Ollama models.
 
@@ -224,7 +224,7 @@ The [duplication ratchet](tools/duplication/README.md) documents how to reproduc
 | [Goose](https://github.com/aaif-goose/goose) | [v1.61.1](https://github.com/aaif-goose/goose/releases/tag/v1.61.1) | 236,022 | 60.7 MiB | 204.2 MiB |
 | [Codex CLI](https://github.com/openai/codex) | [v0.172.0](https://github.com/openai/codex/releases/tag/rust-v0.172.0) | 1,063,103 | 119.6 MiB | 306.4 MiB |
 
-**Source counts.** `cloc` counts nonblank, noncomment lines at each release tag. Pi, OpenCode, and Gemini CLI include their CLI and local runtime packages. Aider covers its Python package, Goose its Rust crates, and Codex the `codex-rs` workspace. Separate test files, vendored code, and generated files identified by name or directory are excluded. Inline Rust tests are included. CodeGollm has 6,591 Go lines including tests, and Pi has 65,142 lines in its coding-agent package alone.
+**Source counts.** `cloc` counts nonblank, noncomment lines at each release tag. Pi, OpenCode, and Gemini CLI include their CLI and local runtime packages. Aider covers its Python package, Goose its Rust crates, and Codex the `codex-rs` workspace. Separate test files, vendored code, and generated files identified by name or directory are excluded. Inline Rust tests are included. CodeGollm v0.5.2 has 6,591 Go lines including tests, and Pi has 65,142 lines in its coding-agent package alone.
 
 **Release packages.** Sizes are for Linux x86-64 artifacts where available. Aider’s wheel requires Python and separately installed dependencies, and the Gemini CLI bundle uses Node.js. The Codex row measures the single CLI binary. Its standard installer downloads the package with helper binaries, which is 191.1 MiB compressed and 503.2 MiB unpacked. [Codex installer source](https://github.com/openai/codex/blob/rust-v0.172.0/scripts/install/install.sh)
 
