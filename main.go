@@ -297,6 +297,7 @@ type model struct {
 	goalContext      context.Context
 	cancelGoal       context.CancelFunc
 	logs             []logLine
+	replyMarkdown    *markdownCache
 	busy             bool
 	workingFrame     int
 	pending          *toolRequest
@@ -431,6 +432,7 @@ func main() {
 		summaryThrough:   summaryThrough,
 		goal:             goal,
 		logs:             logs,
+		replyMarkdown:    &markdownCache{},
 	}
 	m = m.saveSession()
 
@@ -469,7 +471,7 @@ func loadConfig() (Config, string, error) {
 		ContextBudgetTokens:       defaultContextBudget,
 		BashTimeout:               defaultBashTimeout,
 		BashMaxTimeout:            defaultBashMaxTimeout,
-		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools. Use read with a pattern for workspace text searches, or with list_files for file discovery.",
+		SystemPrompt:              "You are codegollm, a minimal local coding agent with read, write, edit, and bash tools. Use read with a pattern for workspace text searches, or with list_files for file discovery. Use Markdown lists, inline code, and fenced code blocks when they make a reply easier to read.",
 	}
 	path := findConfigPath()
 	data, err := os.ReadFile(path)
@@ -1938,7 +1940,12 @@ func (m model) renderLogLine(line logLine) string {
 	if textWidth < 20 {
 		textWidth = 20
 	}
-	wrapped := wrapText(line.Text, textWidth)
+	var wrapped string
+	if line.Kind == "assistant" {
+		wrapped = m.replyMarkdown.render(line.Text, textWidth)
+	} else {
+		wrapped = wrapText(line.Text, textWidth)
+	}
 	lines := strings.Split(wrapped, "\n")
 	var b strings.Builder
 	for i, text := range lines {

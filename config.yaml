@@ -53,8 +53,7 @@ system_prompt: |
   - write arguments: {"path":"relative/file","content":"complete file content"}
   - edit arguments: {"path":"relative/file","old":"exact text","new":"replacement text"}
   - bash arguments: {"command":"shell command","timeout":"5m"} (timeout is optional).
-  - Write plain terminal text, not Markdown.
-  - Do not use headings, tables, bullet nests, or fenced code blocks unless the user asks.
+  - Use Markdown headings, lists, inline code, and fenced code blocks when they make a reply easier to read.
   - Prefer small, focused changes.
   - Read files before editing them.
   - Use write only for new files or full replacements.
