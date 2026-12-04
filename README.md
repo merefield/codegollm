@@ -1,6 +1,6 @@
 # CodeGollm
 
-Current version: `0.6.0`
+Current version: `0.7.0`
 
 `codegollm` is a minimal Go/Bubble Tea coding TUI. It supports OpenAI API-key auth, ChatGPT OAuth via the ChatGPT/Codex Responses backend, and local Ollama models.
 
