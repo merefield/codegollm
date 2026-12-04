@@ -64,6 +64,8 @@ Prompt controls:
 
 While a model call, tool run, model list, or login flow is active, the `working...` indicator animates.
 
+Assistant replies render basic Markdown in the terminal, including headings, emphasis, lists, quotes, links, and code blocks. The session stores the original Markdown text.
+
 Approval controls:
 
 - `y` or `Enter`: approve once.
